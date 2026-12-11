@@ -1,0 +1,14 @@
+[package]
+name = "clahe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "Apache-2.0"
+description = "Contrast Limited Adaptive Histogram Equalization (CLAHE) for 8-bit and 16-bit grey images. Clean-room Rust port of the Graphics Gems IV clahe.c (Zuiderveld, 1994)."
+publish = false
+exclude = ["tests/fuzz", "tests/parity", ".github"]
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

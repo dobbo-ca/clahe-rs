@@ -1,0 +1,474 @@
+//! The CLAHE algorithm of Graphics Gems IV `clahe.c` (Zuiderveld, 1994), restated in safe Rust.
+//!
+//! Two phases. Phase 1 makes one grey-level mapping per contextual region: a histogram of the
+//! region (through a lookup table that scales grey values to bins), clipped, then equalized into
+//! `min..=max`. Phase 2 replaces each pixel by the bilinear interpolation of the mappings of the
+//! four nearest regions. The arithmetic (f32 where `clahe.c` uses float, u64 where it uses
+//! unsigned long on LP64) is chosen so the output is bit-exact with `clahe.c`.
+//!
+//! Threads own disjoint bands of whole region rows. Phase 1 of a region row reads only its own
+//! band, so after a barrier each thread can interpolate its own rows in place, with the mappings
+//! of the neighbour region rows read from shared `OnceLock`s.
+
+use crate::{Error, Limits, Params};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Barrier, OnceLock};
+
+/// A grey pixel type.
+pub(crate) trait Pixel: Copy + Send + Sync {
+    /// Number of grey levels; `max` must be below it (`uiNR_OF_GREY` of `clahe.c`).
+    const LEVELS: u32;
+    fn level(self) -> usize;
+    /// `v` is at most `max`, so it always fits.
+    fn from_level(v: u64) -> Self;
+}
+
+impl Pixel for u8 {
+    const LEVELS: u32 = 256;
+    fn level(self) -> usize {
+        usize::from(self)
+    }
+    fn from_level(v: u64) -> Self {
+        v as u8
+    }
+}
+
+impl Pixel for u16 {
+    const LEVELS: u32 = 65536;
+    fn level(self) -> usize {
+        usize::from(self)
+    }
+    fn from_level(v: u64) -> Self {
+        v as u16
+    }
+}
+
+/// The checked geometry and parameters of one call.
+struct Geo {
+    width: usize,
+    nrx: usize,
+    nry: usize,
+    /// Region size in pixels.
+    xsize: usize,
+    ysize: usize,
+    bins: usize,
+    clip: u64,
+    min: u64,
+    max: u64,
+    /// Pixels per region.
+    npix: u64,
+}
+
+/// What every worker shares.
+struct Ctx<'a> {
+    g: &'a Geo,
+    lut: &'a [u32],
+    /// The mappings of each region row: `nrx * bins` values, region after region.
+    maps: &'a [OnceLock<Vec<u64>>],
+    cancel: &'a AtomicBool,
+    err: &'a OnceLock<Error>,
+}
+
+pub(crate) fn run<P: Pixel>(
+    image: &mut [P],
+    width: usize,
+    height: usize,
+    p: &Params,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<(), Error> {
+    if width > limits.max_width || height > limits.max_height {
+        return Err(Error::LimitExceeded);
+    }
+    let pixels = width.checked_mul(height).ok_or(Error::LimitExceeded)?;
+    if pixels > limits.max_pixels {
+        return Err(Error::LimitExceeded);
+    }
+    if image.len() != pixels {
+        return Err(Error::BufferSize);
+    }
+    // The order of the clahe.c checks, so the same input gives the same error.
+    if p.regions_x > limits.max_regions_x || p.regions_y > limits.max_regions_y {
+        return Err(Error::TooManyRegions);
+    }
+    // clahe.c divides by zero here.
+    if p.regions_x == 0 || p.regions_y == 0 {
+        return Err(Error::TooFewRegions);
+    }
+    let (nrx, nry) = (p.regions_x as usize, p.regions_y as usize);
+    if !width.is_multiple_of(nrx) || !height.is_multiple_of(nry) {
+        return Err(Error::NotMultiple);
+    }
+    if u32::from(p.max) >= P::LEVELS || p.min >= p.max {
+        return Err(Error::InvalidRange);
+    }
+    if nrx < 2 || nry < 2 {
+        return Err(Error::TooFewRegions);
+    }
+    if p.clip_limit == 1.0 || pixels == 0 {
+        return Ok(());
+    }
+    let bins = if p.bins == 0 { 128 } else { p.bins as usize };
+
+    // Charge the working memory before any allocation.
+    let (min, max) = (u64::from(p.min), u64::from(p.max));
+    let lut_len = usize::from(p.max) + 1;
+    let map_bytes = nrx
+        .checked_mul(nry)
+        .and_then(|n| n.checked_mul(bins))
+        .and_then(|n| n.checked_mul(8))
+        .ok_or(Error::LimitExceeded)?;
+    let charge = map_bytes
+        .checked_add(lut_len * 4)
+        .ok_or(Error::LimitExceeded)?;
+    if charge > limits.max_alloc {
+        return Err(Error::LimitExceeded);
+    }
+
+    let lut = make_lut(min, max, bins)?;
+    let (xsize, ysize) = (width / nrx, height / nry);
+    let npix = (xsize * ysize) as u64;
+    let clip = if p.clip_limit > 0.0 {
+        ((p.clip_limit * npix as f32 / bins as f32) as u64).max(1)
+    } else {
+        1 << 14
+    };
+    let g = Geo {
+        width,
+        nrx,
+        nry,
+        xsize,
+        ysize,
+        bins,
+        clip,
+        min,
+        max,
+        npix,
+    };
+
+    let maps: Vec<OnceLock<Vec<u64>>> = (0..nry).map(|_| OnceLock::new()).collect();
+    let err = OnceLock::new();
+    let ctx = Ctx {
+        g: &g,
+        lut: &lut,
+        maps: &maps,
+        cancel,
+        err: &err,
+    };
+
+    let threads = workers(limits.max_threads, nry, pixels);
+    if threads == 1 {
+        work(image, 0, &ctx, None);
+    } else {
+        // Whole region rows per thread, as even as possible.
+        let band_len = ysize * width;
+        let mut bands = Vec::with_capacity(threads);
+        let (mut rest, mut k0) = (image, 0);
+        for i in 0..threads {
+            let rows = nry / threads + usize::from(i < nry % threads);
+            let (band, r) = rest.split_at_mut(rows * band_len);
+            bands.push((band, k0));
+            (rest, k0) = (r, k0 + rows);
+        }
+        let barrier = Barrier::new(threads);
+        // ponytail: one scope per call, no shared pool; add a pool if the bench shows the spawns.
+        std::thread::scope(|s| {
+            let mut bands = bands.into_iter();
+            let first = bands.next();
+            for (band, k0) in bands {
+                let (ctx, barrier) = (&ctx, &barrier);
+                s.spawn(move || work(band, k0, ctx, Some(barrier)));
+            }
+            if let Some((band, k0)) = first {
+                work(band, k0, &ctx, Some(&barrier));
+            }
+        });
+    }
+    match err.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// The thread count of one call: at most `max_threads` and one per region row, and fewer for
+/// small images (one per 64 Ki pixels), so a small image does not pay for spawns.
+fn workers(max_threads: usize, nry: usize, pixels: usize) -> usize {
+    max_threads.max(1).min(nry).min((pixels >> 16).max(1))
+}
+
+/// Grey value to bin (`MakeLut`). Values below `min` share the bin of `min`.
+fn make_lut(min: u64, max: u64, bins: usize) -> Result<Vec<u32>, Error> {
+    let len = max as usize + 1;
+    let mut lut = Vec::new();
+    lut.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+    // clahe.c truncates this to the pixel type, which divides by zero for 8-bit with one bin and
+    // the full 0..=255 range; it never truncates here.
+    let bin_size = 1 + (max - min) / bins as u64;
+    lut.extend((0..len as u64).map(|v| (v.saturating_sub(min) / bin_size) as u32));
+    Ok(lut)
+}
+
+/// One thread's share: the region rows `k0..` that `band` holds.
+fn work<P: Pixel>(band: &mut [P], k0: usize, ctx: &Ctx, barrier: Option<&Barrier>) {
+    let g = ctx.g;
+    for (i, region_row) in band.chunks(g.ysize * g.width).enumerate() {
+        if ctx.err.get().is_some() {
+            break;
+        }
+        if ctx.cancel.load(Ordering::Relaxed) {
+            let _ = ctx.err.set(Error::Cancelled);
+            break;
+        }
+        match region_row_maps(region_row, g, ctx.lut) {
+            Ok(m) => {
+                let _ = ctx.maps[k0 + i].set(m);
+            }
+            Err(e) => {
+                let _ = ctx.err.set(e);
+                break;
+            }
+        }
+    }
+    // Every thread reaches the barrier, also after an error, so none waits forever.
+    if let Some(b) = barrier {
+        b.wait();
+    }
+    if ctx.err.get().is_some() {
+        return;
+    }
+    let y0 = k0 * g.ysize;
+    for (i, row) in band.chunks_mut(g.width).enumerate() {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            let _ = ctx.err.set(Error::Cancelled);
+            return;
+        }
+        if !interpolate_row(row, y0 + i, g, ctx.lut, ctx.maps) {
+            // Not reached: every mapping is set before the barrier, or err is set.
+            let _ = ctx.err.set(Error::OutOfMemory);
+            return;
+        }
+    }
+}
+
+/// The mappings of the `nrx` regions of one region row (`ysize` image rows).
+fn region_row_maps<P: Pixel>(region_row: &[P], g: &Geo, lut: &[u32]) -> Result<Vec<u64>, Error> {
+    let mut maps = Vec::new();
+    maps.try_reserve_exact(g.nrx * g.bins)
+        .map_err(|_| Error::OutOfMemory)?;
+    maps.resize(g.nrx * g.bins, 0);
+    let top = g.max as usize;
+    for row in region_row.chunks_exact(g.width) {
+        for (hist, cells) in maps.chunks_exact_mut(g.bins).zip(row.chunks_exact(g.xsize)) {
+            for px in cells {
+                hist[lut[px.level().min(top)] as usize] += 1;
+            }
+        }
+    }
+    for hist in maps.chunks_exact_mut(g.bins) {
+        clip_histogram(hist, g.clip)?;
+        map_histogram(hist, g.min, g.max, g.npix);
+    }
+    Ok(maps)
+}
+
+/// Clips every bin at `clip` and gives the excess back to the bins below it (`ClipHistogram`).
+fn clip_histogram(hist: &mut [u64], clip: u64) -> Result<(), Error> {
+    let n = hist.len() as u64;
+    let mut excess: u64 = hist.iter().map(|&b| b.saturating_sub(clip)).sum();
+    let incr = excess / n;
+    // clahe.c computes this in unsigned arithmetic: it wraps when incr > clip, and then no bin
+    // takes the second branch.
+    let upper = clip.wrapping_sub(incr);
+    for b in hist.iter_mut() {
+        if *b > clip {
+            *b = clip;
+        } else if *b > upper {
+            excess = excess.wrapping_sub(*b - upper);
+            *b = clip;
+        } else {
+            excess = excess.wrapping_sub(incr);
+            *b += incr;
+        }
+    }
+    // Hand out the rest one by one, in strides over the bins, from every start bin in turn.
+    while excess > 0 {
+        // Each pass visits every bin, so it makes progress if and only if a bin is below the
+        // clip limit. clahe.c loops forever when none is.
+        if !hist.iter().any(|&b| b < clip) {
+            return Err(Error::ClipStall);
+        }
+        let mut start = 0;
+        while excess > 0 && start < hist.len() {
+            let step = ((n / excess) as usize).max(1);
+            let mut i = start;
+            while i < hist.len() && excess > 0 {
+                if hist[i] < clip {
+                    hist[i] += 1;
+                    excess -= 1;
+                }
+                i += step;
+            }
+            start += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Cumulates the histogram into a mapping onto `min..=max` (`MapHistogram`), in f32 as clahe.c.
+fn map_histogram(hist: &mut [u64], min: u64, max: u64, npix: u64) {
+    let scale = (max - min) as f32 / npix as f32;
+    let mut sum = 0u64;
+    for b in hist.iter_mut() {
+        sum += *b;
+        *b = ((min as f32 + sum as f32 * scale) as u64).min(max);
+    }
+}
+
+/// Where position `pos` lies on one axis of `n` regions of `size` pixels: the two regions to
+/// interpolate between, the offset in the interpolation cell and the cell size. The first and
+/// last half regions use one region only (`clahe.c`'s special cases for the border).
+fn cell(pos: usize, size: usize, n: usize) -> (usize, usize, usize, usize) {
+    let half = size >> 1;
+    if pos < half {
+        return (0, 0, pos, half);
+    }
+    let p = pos - half;
+    let i = p / size;
+    if i >= n - 1 {
+        (n - 1, n - 1, p - (n - 1) * size, (size + 1) >> 1)
+    } else {
+        (i, i + 1, p % size, size)
+    }
+}
+
+/// Interpolates one image row in place (`Interpolate`). False if a mapping is missing.
+fn interpolate_row<P: Pixel>(
+    row: &mut [P],
+    y: usize,
+    g: &Geo,
+    lut: &[u32],
+    maps: &[OnceLock<Vec<u64>>],
+) -> bool {
+    let (yu, yb, yc, suby) = cell(y, g.ysize, g.nry);
+    let (Some(mu), Some(mb)) = (maps[yu].get(), maps[yb].get()) else {
+        return false;
+    };
+    let yinv = (suby - yc) as u64;
+    let yc = yc as u64;
+    let (b, top) = (g.bins, g.max as usize);
+    let mut rest = row;
+    for cx in 0..=g.nrx {
+        let (xl, xr, subx) = if cx == 0 {
+            (0, 0, g.xsize >> 1)
+        } else if cx == g.nrx {
+            (g.nrx - 1, g.nrx - 1, (g.xsize + 1) >> 1)
+        } else {
+            (cx - 1, cx, g.xsize)
+        };
+        let (cells, r) = rest.split_at_mut(subx);
+        rest = r;
+        let (lu, ru) = (&mu[xl * b..][..b], &mu[xr * b..][..b]);
+        let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
+        // clahe.c shifts instead of dividing when num is a power of two: the same result.
+        let num = (subx * suby) as u64;
+        for (xc, px) in cells.iter_mut().enumerate() {
+            let v = lut[px.level().min(top)] as usize;
+            let xc = xc as u64;
+            let xinv = subx as u64 - xc;
+            let top_mix = xinv * lu[v] + xc * ru[v];
+            let bottom_mix = xinv * lb[v] + xc * rb[v];
+            *px = P::from_level((yinv * top_mix + yc * bottom_mix) / num);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_cover_every_position_once() {
+        for n in 2..6 {
+            for size in 1..9 {
+                // Every position maps to a cell, and the cell offsets restart where a cell ends.
+                let mut prev: Option<(usize, usize, usize, usize)> = None;
+                for pos in 0..n * size {
+                    let c = cell(pos, size, n);
+                    assert!(
+                        c.2 < c.3,
+                        "offset inside cell: n={n} size={size} pos={pos} {c:?}"
+                    );
+                    assert!(c.1 < n && c.1 <= c.0 + 1);
+                    if let Some(p) = prev {
+                        let same = p.0 == c.0 && p.1 == c.1;
+                        assert_eq!(c.2, if same { p.2 + 1 } else { 0 });
+                    } else {
+                        assert_eq!(c.2, 0);
+                    }
+                    prev = Some(c);
+                }
+            }
+        }
+    }
+
+    /// clahe.c does not keep the pixel count: a bin in (upper, clip] gains `clip - b`, but the
+    /// excess loses `b - upper`. So this checks only that the loop ends, and on success that
+    /// every bin that was above the limit is exactly at it.
+    #[test]
+    fn clip_always_ends() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..2000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let bins = (seed % 300) as usize + 1;
+            let clip = (seed >> 20) % 50 + 1;
+            let mut hist: Vec<u64> = (0..bins).map(|i| (seed >> (i % 40)) % 90).collect();
+            let before = hist.clone();
+            match clip_histogram(&mut hist, clip) {
+                Ok(()) => {
+                    for (b, a) in before.iter().zip(&hist) {
+                        assert!(*b <= clip || *a == clip);
+                    }
+                }
+                Err(e) => assert_eq!(e, Error::ClipStall),
+            }
+        }
+    }
+
+    #[test]
+    fn clip_stall_when_no_room() {
+        // 4 bins of at most 1 cannot hold 10 pixels.
+        let mut hist = vec![10, 0, 0, 0];
+        assert_eq!(clip_histogram(&mut hist, 1), Err(Error::ClipStall));
+    }
+
+    #[test]
+    fn workers_respect_max_threads() {
+        for max in 0..20 {
+            for nry in 2..17 {
+                for pixels in [0, 1 << 10, 1 << 16, 1 << 20, 1 << 26] {
+                    let w = workers(max, nry, pixels);
+                    assert!(w >= 1 && w <= max.max(1) && w <= nry);
+                }
+            }
+        }
+        assert_eq!(workers(1, 16, 1 << 26), 1);
+    }
+
+    #[test]
+    fn lut_is_below_bins() {
+        for (min, max, bins) in [
+            (0, 255, 1),
+            (0, 255, 128),
+            (3, 4095, 7),
+            (0, 65535, 1),
+            (10, 11, 5000),
+        ] {
+            let lut = make_lut(min, max, bins).unwrap();
+            assert!(lut.iter().all(|&v| (v as usize) < bins));
+            assert_eq!(lut[min as usize], 0);
+        }
+    }
+}

@@ -1,0 +1,26 @@
+clahe
+Copyright 2026 dobbo-ca contributors
+
+This crate is a clean-room Rust port of the CLAHE routine in clahe.c from
+"Graphics Gems IV" (Academic Press, 1994):
+
+  "Contrast Limited Adaptive Histogram Equalization"
+  by Karel Zuiderveld, Computer Vision Research Group, Utrecht, The Netherlands
+  https://github.com/erich666/GraphicsGems/blob/aed3c42de96bb34c6ed5d517040a86c93ff9e5f1/gemsiv/clahe.c
+
+The algorithm in src/clahe.rs (lookup table, histogram, clipping and
+redistribution, mapping, and bilinear interpolation of the region mappings)
+follows that code. The Rust text is new; it does not copy the C text.
+
+tests/parity/c/upstream/clahe.c is an unchanged copy of that file, used only
+as the test oracle in CI. It is not part of the crate. The Graphics Gems code
+is distributed under this licence (tests/parity/c/upstream/LICENSE.md):
+
+  EULA: The Graphics Gems code is copyright-protected. In other words, you
+  cannot claim the text of the code as your own and resell it. Using the code
+  is permitted in any program, product, or library, non-commercial or
+  commercial. Giving credit is not required, though is a nice gesture. The
+  code comes as-is, and if there are any flaws or problems with any Gems code,
+  nobody involved with Gems - authors, editors, publishers, or webmasters -
+  are to be held responsible. Basically, don't be a jerk, and remember that
+  anything free comes with no guarantee.
