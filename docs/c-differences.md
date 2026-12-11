@@ -17,3 +17,8 @@ The output is bit-exact with `clahe.c` for every input on which `clahe.c` is def
 `clahe.c` documents that a clip limit below 1 gives plain AHE, but its code does so only for a
 limit of 0 or less; this crate follows the code. The AHE limit is `clahe.c`'s fixed 16384 per
 bin, kept for parity.
+
+Kept from `clahe.c` on purpose, for parity: `ClipHistogram` does not keep the pixel count of a
+region. A bin between `clip - excess / bins` and `clip` is raised to `clip`, but the excess is
+reduced by a different amount, so a clipped histogram can hold a few more or fewer pixels than
+the region has. The mapping then uses the region's real pixel count.

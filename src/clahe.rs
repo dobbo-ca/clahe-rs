@@ -412,8 +412,11 @@ mod tests {
         }
     }
 
+    /// clahe.c does not keep the pixel count: a bin in (upper, clip] gains `clip - b`, but the
+    /// excess loses `b - upper`. So this checks only that the loop ends, and on success that
+    /// every bin that was at or above the limit is exactly at it.
     #[test]
-    fn clip_keeps_the_pixel_count() {
+    fn clip_always_ends() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..2000 {
             seed ^= seed << 13;
@@ -422,13 +425,14 @@ mod tests {
             let bins = (seed % 300) as usize + 1;
             let clip = (seed >> 20) % 50 + 1;
             let mut hist: Vec<u64> = (0..bins).map(|i| (seed >> (i % 40)) % 90).collect();
-            let total: u64 = hist.iter().sum();
+            let before = hist.clone();
             match clip_histogram(&mut hist, clip) {
-                Ok(()) => assert_eq!(hist.iter().sum::<u64>(), total),
-                Err(e) => {
-                    assert_eq!(e, Error::ClipStall);
-                    assert!(clip * (bins as u64) < total);
+                Ok(()) => {
+                    for (b, a) in before.iter().zip(&hist) {
+                        assert!(*b < clip || *a == clip);
+                    }
                 }
+                Err(e) => assert_eq!(e, Error::ClipStall),
             }
         }
     }
