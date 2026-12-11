@@ -8,8 +8,9 @@ only. The crate itself has no C and no build script.
   without (16-bit pixels, 12-bit range). Both use `-O2 -ffp-contract=off`, so the f32 mapping
   has no fused multiply-add on any target.
 - `oracle -gen` writes the inputs: 7 fixed cases (512 × 512 and 640 × 480 images, one-pixel
-  regions, AHE where the fixed limit of 16384 still clips) and 793 random ones (8 and 16 bit,
-  1 to 20 regions per axis, region sizes 1 to 72, random grey ranges including `min >= max`,
+  -wide regions, AHE where the fixed limit of 16384 still clips) and 793 random ones (8 and 16 bit,
+  1 to 20 regions per axis, region widths 1 to 72 and heights 2 to 72 (height 1 crashes
+  `clahe.c` on 64-bit: `c-differences.md`), random grey ranges including `min >= max`,
   12 bin counts, 17 clip limits from -1 to 1e6, five pixel patterns, some sizes that are not a
   multiple of the region count).
 - `oracle IN OUT` runs each case in a child process and writes the pixels (`.out`) or an error
