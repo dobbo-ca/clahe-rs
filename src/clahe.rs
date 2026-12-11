@@ -369,15 +369,24 @@ fn interpolate_row<P: Pixel>(
         rest = r;
         let (lu, ru) = (&mu[xl * b..][..b], &mu[xr * b..][..b]);
         let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
-        // clahe.c shifts instead of dividing when num is a power of two: the same result.
         let num = (subx * suby) as u64;
-        for (xc, px) in cells.iter_mut().enumerate() {
+        let mix = |px: P, xc: usize| {
             let v = lut[px.level().min(top)] as usize;
             let xc = xc as u64;
             let xinv = subx as u64 - xc;
-            let top_mix = xinv * lu[v] + xc * ru[v];
-            let bottom_mix = xinv * lb[v] + xc * rb[v];
-            *px = P::from_level((yinv * top_mix + yc * bottom_mix) / num);
+            yinv * (xinv * lu[v] + xc * ru[v]) + yc * (xinv * lb[v] + xc * rb[v])
+        };
+        // As clahe.c: a shift when num is a power of two (the same result, and much faster than
+        // a 64-bit division), else a division.
+        if num.is_power_of_two() {
+            let shift = num.trailing_zeros();
+            for (xc, px) in cells.iter_mut().enumerate() {
+                *px = P::from_level(mix(*px, xc) >> shift);
+            }
+        } else {
+            for (xc, px) in cells.iter_mut().enumerate() {
+                *px = P::from_level(mix(*px, xc) / num);
+            }
         }
     }
     true
