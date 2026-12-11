@@ -329,7 +329,7 @@ fn one_pixel_regions_and_empty_images() {
         clip_limit: 2.0,
         ..Params::default()
     };
-    let mut img = vec![10u8, 200, 30, 40, 250, 0];
+    let mut img = [10u8, 200, 30, 40, 250, 0];
     clahe_u8(&mut img[..], 3, 2, &p, &one_thread(), &no_cancel()).unwrap();
     let mut empty: Vec<u8> = Vec::new();
     clahe_u8(&mut empty, 0, 0, &p, &one_thread(), &no_cancel()).unwrap();

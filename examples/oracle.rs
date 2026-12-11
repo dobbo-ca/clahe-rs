@@ -66,8 +66,10 @@ fn main() {
             (r, img)
         } else {
             let mut img: Vec<u16> = pixels
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             let r = clahe::clahe_u16(&mut img, w, ht, &p, &limits, &cancel);
             (r, img.iter().flat_map(|v| v.to_le_bytes()).collect())
