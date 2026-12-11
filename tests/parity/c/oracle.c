@@ -71,13 +71,13 @@ static int gen(const char *dir) {
                                       2.5f, 3.0f, 3.0f, 4.0f, 4.0f, 8.0f, 40.0f, 1e6f};
     int idx = 0;
     rng_state = 0x2545F4914F6CDD1DULL;
-    /* Fixed cases: realistic sizes, one-pixel regions, and AHE (clip 0) where the fixed
+    /* Fixed cases: realistic sizes, one-pixel-wide regions, and AHE (clip 0) where the fixed
      * 16384 limit still clips (65536 pixels in 4 bins). */
     if (write_case(dir, idx++, 8, 512, 512, 0, 255, 8, 8, 256, 2.0f, 4)) return 1;
     if (write_case(dir, idx++, 16, 512, 512, 0, 4095, 8, 8, 4096, 2.0f, 4)) return 1;
     if (write_case(dir, idx++, 16, 640, 480, 100, 3000, 16, 16, 128, 3.0f, 0)) return 1;
-    if (write_case(dir, idx++, 8, 3, 2, 0, 255, 3, 2, 128, 2.0f, 0)) return 1;
-    if (write_case(dir, idx++, 8, 16, 16, 0, 255, 16, 16, 128, 2.0f, 0)) return 1;
+    if (write_case(dir, idx++, 8, 3, 4, 0, 255, 3, 2, 128, 2.0f, 0)) return 1;
+    if (write_case(dir, idx++, 8, 16, 32, 0, 255, 16, 16, 128, 2.0f, 0)) return 1;
     if (write_case(dir, idx++, 8, 512, 512, 0, 255, 2, 2, 4, 0.0f, 0)) return 1;
     if (write_case(dir, idx++, 16, 512, 512, 0, 4095, 2, 2, 4, -1.0f, 1)) return 1;
     while (idx < 800) {
@@ -87,7 +87,8 @@ static int gen(const char *dir) {
         for (int a = 0; a < 2; a++) {
             unsigned r = rng() % 40;
             n[a] = r == 0 ? 1 : r == 1 ? 17 : r == 2 ? 20 : 2 + rng() % 15;
-            s[a] = 1 + rng() % 24;
+            /* Region height 1 crashes clahe.c on LP64 (docs/c-differences.md): heights from 2. */
+            s[a] = 1 + a + rng() % 24;
             if (rng() % 30 == 0) s[a] = 33 + rng() % 40;
             dim[a] = n[a] * s[a] + (rng() % 40 == 0 ? 1 : 0);
         }

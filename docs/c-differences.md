@@ -10,6 +10,7 @@ The output is bit-exact with `clahe.c` for every input on which `clahe.c` is def
 | 16-bit with `max` ≥ 4096 | -5 (12-bit only) | accepted up to 65535 |
 | pixels outside `min..=max` | reads undefined table entries | classified as the nearest bound |
 | 0 regions | division by zero | `Error::TooFewRegions` |
+| region height 1 (on 64-bit) | `(uiSubY - 1) * uiXRes` wraps in 32-bit `unsigned int` and moves the 64-bit pointer about 4 GB: crash | the result of the 32-bit arithmetic: the empty top border band, then the next rows |
 | empty image | undefined float conversion | `Ok`, nothing to do |
 | `max_regions_*` | compile-time constants (16) | `Limits` fields (default 16) |
 | clip limit so large that `clip * pixels / bins` overflows | undefined float conversion | saturates: no clipping |
