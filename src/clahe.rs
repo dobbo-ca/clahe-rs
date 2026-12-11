@@ -96,7 +96,7 @@ pub(crate) fn run<P: Pixel>(
         return Err(Error::TooFewRegions);
     }
     let (nrx, nry) = (p.regions_x as usize, p.regions_y as usize);
-    if width % nrx != 0 || height % nry != 0 {
+    if !width.is_multiple_of(nrx) || !height.is_multiple_of(nry) {
         return Err(Error::NotMultiple);
     }
     if u32::from(p.max) >= P::LEVELS || p.min >= p.max {
@@ -427,7 +427,7 @@ mod tests {
                 Ok(()) => assert_eq!(hist.iter().sum::<u64>(), total),
                 Err(e) => {
                     assert_eq!(e, Error::ClipStall);
-                    assert!(clip * bins as u64 < total);
+                    assert!(clip * (bins as u64) < total);
                 }
             }
         }
