@@ -25,9 +25,10 @@
 //! Every entry point takes [`Limits`]:
 //!
 //! - `max_alloc` (bytes, default 256 MiB): the peak working memory of one call, all threads
-//!   together: the region mappings (`regions_x * regions_y * bins * 8` bytes) and the grey-level
-//!   lookup table. It is charged before anything is allocated. The image itself belongs to the
-//!   caller and is not charged. Thread stacks are not charged.
+//!   together: the region mappings (`regions_x * regions_y * bins * 2` bytes), one histogram per
+//!   thread (`bins * 8` bytes) and the grey-level lookup table (256 KiB). It is charged before
+//!   anything is allocated. The image itself belongs to the caller and is not charged. Thread
+//!   stacks are not charged.
 //! - `max_threads` (default: `std::thread::available_parallelism()`): the most OS threads one call
 //!   uses, the calling thread included. `max_threads = 1` spawns no thread.
 //! - `max_width`, `max_height` (default 1 << 20) and `max_pixels` (default 1 << 30).

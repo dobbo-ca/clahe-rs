@@ -14,19 +14,23 @@ use crate::{Error, Limits, Params};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, OnceLock};
 
+/// The grey value to bin table, for every u16 (and so every u8) value: indexing it with a pixel
+/// needs no bounds check and no clamp.
+type Lut = [u32; 65536];
+
 /// A grey pixel type.
 pub(crate) trait Pixel: Copy + Send + Sync {
     /// Number of grey levels; `max` must be below it (`uiNR_OF_GREY` of `clahe.c`).
     const LEVELS: u32;
-    fn level(self) -> usize;
+    fn bin(self, lut: &Lut) -> usize;
     /// `v` is at most `max`, so it always fits.
     fn from_level(v: u64) -> Self;
 }
 
 impl Pixel for u8 {
     const LEVELS: u32 = 256;
-    fn level(self) -> usize {
-        usize::from(self)
+    fn bin(self, lut: &Lut) -> usize {
+        lut[usize::from(self)] as usize
     }
     fn from_level(v: u64) -> Self {
         v as u8
@@ -35,8 +39,8 @@ impl Pixel for u8 {
 
 impl Pixel for u16 {
     const LEVELS: u32 = 65536;
-    fn level(self) -> usize {
-        usize::from(self)
+    fn bin(self, lut: &Lut) -> usize {
+        lut[usize::from(self)] as usize
     }
     fn from_level(v: u64) -> Self {
         v as u16
@@ -62,9 +66,10 @@ struct Geo {
 /// What every worker shares.
 struct Ctx<'a> {
     g: &'a Geo,
-    lut: &'a [u32],
-    /// The mappings of each region row: `nrx * bins` values, region after region.
-    maps: &'a [OnceLock<Vec<u64>>],
+    lut: &'a Lut,
+    /// The mappings of each region row: `nrx * bins` values, region after region. A mapped value
+    /// is at most `max`, so u16 holds it.
+    maps: &'a [OnceLock<Vec<u16>>],
     cancel: &'a AtomicBool,
     err: &'a OnceLock<Error>,
 }
@@ -110,16 +115,19 @@ pub(crate) fn run<P: Pixel>(
     }
     let bins = if p.bins == 0 { 128 } else { p.bins as usize };
 
-    // Charge the working memory before any allocation.
+    // Charge the working memory before any allocation: the mappings (u16), one u64 histogram
+    // per thread, and the lookup table.
     let (min, max) = (u64::from(p.min), u64::from(p.max));
-    let lut_len = usize::from(p.max) + 1;
+    let threads = workers(limits.max_threads, nry, pixels);
     let map_bytes = nrx
         .checked_mul(nry)
         .and_then(|n| n.checked_mul(bins))
-        .and_then(|n| n.checked_mul(8))
+        .and_then(|n| n.checked_mul(2))
         .ok_or(Error::LimitExceeded)?;
-    let charge = map_bytes
-        .checked_add(lut_len * 4)
+    let charge = bins
+        .checked_mul(8 * threads)
+        .and_then(|h| h.checked_add(map_bytes))
+        .and_then(|c| c.checked_add(size_of::<Lut>()))
         .ok_or(Error::LimitExceeded)?;
     if charge > limits.max_alloc {
         return Err(Error::LimitExceeded);
@@ -146,7 +154,7 @@ pub(crate) fn run<P: Pixel>(
         npix,
     };
 
-    let maps: Vec<OnceLock<Vec<u64>>> = (0..nry).map(|_| OnceLock::new()).collect();
+    let maps: Vec<OnceLock<Vec<u16>>> = (0..nry).map(|_| OnceLock::new()).collect();
     let err = OnceLock::new();
     let ctx = Ctx {
         g: &g,
@@ -156,7 +164,6 @@ pub(crate) fn run<P: Pixel>(
         err: &err,
     };
 
-    let threads = workers(limits.max_threads, nry, pixels);
     if threads == 1 {
         work(image, 0, &ctx, None);
     } else {
@@ -196,21 +203,34 @@ fn workers(max_threads: usize, nry: usize, pixels: usize) -> usize {
     max_threads.max(1).min(nry).min((pixels >> 16).max(1))
 }
 
-/// Grey value to bin (`MakeLut`). Values below `min` share the bin of `min`.
-fn make_lut(min: u64, max: u64, bins: usize) -> Result<Vec<u32>, Error> {
-    let len = max as usize + 1;
+/// Grey value to bin (`MakeLut`). Values below `min` share the bin of `min`, values above `max`
+/// the bin of `max`.
+fn make_lut(min: u64, max: u64, bins: usize) -> Result<Box<Lut>, Error> {
     let mut lut = Vec::new();
-    lut.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+    lut.try_reserve_exact(65536)
+        .map_err(|_| Error::OutOfMemory)?;
     // clahe.c truncates this to the pixel type, which divides by zero for 8-bit with one bin and
     // the full 0..=255 range; it never truncates here.
     let bin_size = 1 + (max - min) / bins as u64;
-    lut.extend((0..len as u64).map(|v| (v.saturating_sub(min) / bin_size) as u32));
-    Ok(lut)
+    lut.extend(
+        (0..65536)
+            .map(|v: u64| (v.clamp(min, max) - min) / bin_size)
+            .map(|b| b as u32),
+    );
+    lut.into_boxed_slice()
+        .try_into()
+        .map_err(|_| Error::OutOfMemory)
 }
 
 /// One thread's share: the region rows `k0..` that `band` holds.
 fn work<P: Pixel>(band: &mut [P], k0: usize, ctx: &Ctx, barrier: Option<&Barrier>) {
     let g = ctx.g;
+    let mut hist = Vec::new();
+    if hist.try_reserve_exact(g.bins).is_ok() {
+        hist.resize(g.bins, 0);
+    } else {
+        let _ = ctx.err.set(Error::OutOfMemory);
+    }
     for (i, region_row) in band.chunks(g.ysize * g.width).enumerate() {
         if ctx.err.get().is_some() {
             break;
@@ -219,7 +239,7 @@ fn work<P: Pixel>(band: &mut [P], k0: usize, ctx: &Ctx, barrier: Option<&Barrier
             let _ = ctx.err.set(Error::Cancelled);
             break;
         }
-        match region_row_maps(region_row, g, ctx.lut) {
+        match region_row_maps(region_row, g, ctx.lut, &mut hist) {
             Ok(m) => {
                 let _ = ctx.maps[k0 + i].set(m);
             }
@@ -250,23 +270,28 @@ fn work<P: Pixel>(band: &mut [P], k0: usize, ctx: &Ctx, barrier: Option<&Barrier
     }
 }
 
-/// The mappings of the `nrx` regions of one region row (`ysize` image rows).
-fn region_row_maps<P: Pixel>(region_row: &[P], g: &Geo, lut: &[u32]) -> Result<Vec<u64>, Error> {
+/// The mappings of the `nrx` regions of one region row (`ysize` image rows). `hist` is the
+/// thread's histogram, `bins` long.
+fn region_row_maps<P: Pixel>(
+    region_row: &[P],
+    g: &Geo,
+    lut: &Lut,
+    hist: &mut [u64],
+) -> Result<Vec<u16>, Error> {
     let mut maps = Vec::new();
     maps.try_reserve_exact(g.nrx * g.bins)
         .map_err(|_| Error::OutOfMemory)?;
-    maps.resize(g.nrx * g.bins, 0);
-    let top = g.max as usize;
-    for row in region_row.chunks_exact(g.width) {
-        for (hist, cells) in maps.chunks_exact_mut(g.bins).zip(row.chunks_exact(g.xsize)) {
-            for px in cells {
-                hist[lut[px.level().min(top)] as usize] += 1;
+    for rx in 0..g.nrx {
+        hist.fill(0);
+        for row in region_row.chunks_exact(g.width) {
+            for px in &row[rx * g.xsize..][..g.xsize] {
+                hist[px.bin(lut)] += 1;
             }
         }
-    }
-    for hist in maps.chunks_exact_mut(g.bins) {
         clip_histogram(hist, g.clip)?;
         map_histogram(hist, g.min, g.max, g.npix);
+        // A mapped value is at most max, a u16.
+        maps.extend(hist.iter().map(|&m| m as u16));
     }
     Ok(maps)
 }
@@ -346,8 +371,8 @@ fn interpolate_row<P: Pixel>(
     row: &mut [P],
     y: usize,
     g: &Geo,
-    lut: &[u32],
-    maps: &[OnceLock<Vec<u64>>],
+    lut: &Lut,
+    maps: &[OnceLock<Vec<u16>>],
 ) -> bool {
     let (yu, yb, yc, suby) = cell(y, g.ysize, g.nry);
     let (Some(mu), Some(mb)) = (maps[yu].get(), maps[yb].get()) else {
@@ -355,7 +380,7 @@ fn interpolate_row<P: Pixel>(
     };
     let yinv = (suby - yc) as u64;
     let yc = yc as u64;
-    let (b, top) = (g.bins, g.max as usize);
+    let b = g.bins;
     let mut rest = row;
     for cx in 0..=g.nrx {
         let (xl, xr, subx) = if cx == 0 {
@@ -371,10 +396,16 @@ fn interpolate_row<P: Pixel>(
         let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
         let num = (subx * suby) as u64;
         let mix = |px: P, xc: usize| {
-            let v = lut[px.level().min(top)] as usize;
+            let v = px.bin(lut);
             let xc = xc as u64;
             let xinv = subx as u64 - xc;
-            yinv * (xinv * lu[v] + xc * ru[v]) + yc * (xinv * lb[v] + xc * rb[v])
+            let (lu, ru, lb, rb) = (
+                u64::from(lu[v]),
+                u64::from(ru[v]),
+                u64::from(lb[v]),
+                u64::from(rb[v]),
+            );
+            yinv * (xinv * lu + xc * ru) + yc * (xinv * lb + xc * rb)
         };
         // As clahe.c: a shift when num is a power of two (the same result, and much faster than
         // a 64-bit division), else a division.

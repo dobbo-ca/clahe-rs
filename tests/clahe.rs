@@ -133,7 +133,7 @@ fn limits_are_enforced() {
     };
     let mut img = image_u8(64, 64, 2);
     let before = img.clone();
-    // 4 * 4 * 128 * 8 bytes of mappings plus the table: more than 16 KiB.
+    // The 256 KiB table alone is more than 16 KiB.
     let small = Limits {
         max_alloc: 16 << 10,
         ..one_thread()
@@ -167,8 +167,19 @@ fn limits_are_enforced() {
         Err(Error::TooManyRegions)
     );
     assert_eq!(img, before);
+    // u16 mappings, one u64 histogram (one thread) and the 65536-entry u32 table.
+    let need = 4 * 4 * 128 * 2 + 128 * 8 + 65536 * 4;
+    let short = Limits {
+        max_alloc: need - 1,
+        ..one_thread()
+    };
+    assert_eq!(
+        clahe_u8(&mut img[..], 64, 64, &p, &short, &c),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(img, before);
     let enough = Limits {
-        max_alloc: 4 * 4 * 128 * 8 + 256 * 4,
+        max_alloc: need,
         ..one_thread()
     };
     clahe_u8(&mut img[..], 64, 64, &p, &enough, &c).unwrap();
