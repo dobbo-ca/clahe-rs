@@ -36,7 +36,7 @@ clahe::clahe_u8(&mut image, width, height, &params, &limits, &AtomicBool::new(fa
 | `max_regions_x`, `max_regions_y` | 16 | Contextual regions per axis, as in `clahe.c`. |
 
 Size and memory limits return `Error::LimitExceeded`, too many regions `Error::TooManyRegions`.
-Set the `cancel` flag to stop a call with `Error::Cancelled`; it is checked between rows. Each
+Set the `cancel` flag to stop a call with `Error::Cancelled`; it is checked about once per region row. Each
 call uses one `std::thread::scope` and no shared pool. Thread stacks are not charged.
 
 ## Docs

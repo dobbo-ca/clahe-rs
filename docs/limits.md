@@ -15,7 +15,7 @@ Every call takes `&Limits` and a cancel flag. There is no unlimited entry point.
 | `regions_x * regions_y * bins * 2 + threads * bins * 8 + 262144 > max_alloc` | `LimitExceeded` | none |
 | an allocation fails | `OutOfMemory` | -8 |
 | a region's histogram cannot hold its pixels under the clip limit | `ClipStall` | loops forever |
-| the cancel flag is set (checked between rows) | `Cancelled` | none |
+| the cancel flag is set (checked about once per region row) | `Cancelled` | none |
 
 On every error but `Cancelled`, the image is unchanged: phase 1 (the mappings) does not write it.
 

@@ -36,7 +36,7 @@
 //!
 //! A size limit gives [`Error::LimitExceeded`], too many regions [`Error::TooManyRegions`], and a
 //! failed allocation [`Error::OutOfMemory`]. Set the `cancel` flag from another thread to stop a
-//! call: it returns [`Error::Cancelled`]. The flag is checked between rows.
+//! call: it returns [`Error::Cancelled`]. The flag is checked about once per region row.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(

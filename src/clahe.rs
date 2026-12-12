@@ -256,17 +256,8 @@ fn work<P: Pixel>(band: &mut [P], k0: usize, ctx: &Ctx, barrier: Option<&Barrier
     if ctx.err.get().is_some() {
         return;
     }
-    let y0 = k0 * g.ysize;
-    for (i, row) in band.chunks_mut(g.width).enumerate() {
-        if ctx.cancel.load(Ordering::Relaxed) {
-            let _ = ctx.err.set(Error::Cancelled);
-            return;
-        }
-        if !interpolate_row(row, y0 + i, g, ctx.lut, ctx.maps) {
-            // Not reached: every mapping is set before the barrier, or err is set.
-            let _ = ctx.err.set(Error::OutOfMemory);
-            return;
-        }
+    if let Err(e) = interpolate_band(band, k0 * g.ysize, ctx) {
+        let _ = ctx.err.set(e);
     }
 }
 
@@ -366,61 +357,71 @@ fn cell(pos: usize, size: usize, n: usize) -> (usize, usize, usize, usize) {
     }
 }
 
-/// Interpolates one image row in place (`Interpolate`). False if a mapping is missing.
-fn interpolate_row<P: Pixel>(
-    row: &mut [P],
-    y: usize,
-    g: &Geo,
-    lut: &Lut,
-    maps: &[OnceLock<Vec<u16>>],
-) -> bool {
-    let (yu, yb, yc, suby) = cell(y, g.ysize, g.nry);
-    let (Some(mu), Some(mb)) = (maps[yu].get(), maps[yb].get()) else {
-        return false;
-    };
-    let yinv = (suby - yc) as u64;
-    let yc = yc as u64;
+/// Interpolates the rows of one thread's band in place (`Interpolate`), starting at image row
+/// `y0`. As clahe.c, cell by cell, so the four mappings of a cell stay in the L1 cache: the
+/// band's rows are grouped into runs that share the same two region rows, and each run is done
+/// one cell column at a time.
+fn interpolate_band<P: Pixel>(band: &mut [P], y0: usize, ctx: &Ctx) -> Result<(), Error> {
+    let g = ctx.g;
     let b = g.bins;
-    let mut rest = row;
-    for cx in 0..=g.nrx {
-        let (xl, xr, subx) = if cx == 0 {
-            (0, 0, g.xsize >> 1)
-        } else if cx == g.nrx {
-            (g.nrx - 1, g.nrx - 1, (g.xsize + 1) >> 1)
-        } else {
-            (cx - 1, cx, g.xsize)
-        };
-        let (cells, r) = rest.split_at_mut(subx);
-        rest = r;
-        let (lu, ru) = (&mu[xl * b..][..b], &mu[xr * b..][..b]);
-        let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
-        let num = (subx * suby) as u64;
-        let mix = |px: P, xc: usize| {
-            let v = px.bin(lut);
-            let xc = xc as u64;
-            let xinv = subx as u64 - xc;
-            let (lu, ru, lb, rb) = (
-                u64::from(lu[v]),
-                u64::from(ru[v]),
-                u64::from(lb[v]),
-                u64::from(rb[v]),
-            );
-            yinv * (xinv * lu + xc * ru) + yc * (xinv * lb + xc * rb)
-        };
-        // As clahe.c: a shift when num is a power of two (the same result, and much faster than
-        // a 64-bit division), else a division.
-        if num.is_power_of_two() {
-            let shift = num.trailing_zeros();
-            for (xc, px) in cells.iter_mut().enumerate() {
-                *px = P::from_level(mix(*px, xc) >> shift);
-            }
-        } else {
-            for (xc, px) in cells.iter_mut().enumerate() {
-                *px = P::from_level(mix(*px, xc) / num);
-            }
+    let rows = band.len() / g.width;
+    let mut r = 0;
+    while r < rows {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
         }
+        let (yu, yb, yc0, suby) = cell(y0 + r, g.ysize, g.nry);
+        // Within a run the cell offset grows by one per row, until the cell ends.
+        let end = rows.min(r + (suby - yc0));
+        // Not reached: every mapping is set before the barrier.
+        let (Some(mu), Some(mb)) = (ctx.maps[yu].get(), ctx.maps[yb].get()) else {
+            return Err(Error::OutOfMemory);
+        };
+        let mut x0 = 0;
+        for cx in 0..=g.nrx {
+            let (xl, xr, subx) = if cx == 0 {
+                (0, 0, g.xsize >> 1)
+            } else if cx == g.nrx {
+                (g.nrx - 1, g.nrx - 1, (g.xsize + 1) >> 1)
+            } else {
+                (cx - 1, cx, g.xsize)
+            };
+            let (lu, ru) = (&mu[xl * b..][..b], &mu[xr * b..][..b]);
+            let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
+            let num = (subx * suby) as u64;
+            for (i, row) in band[r * g.width..end * g.width]
+                .chunks_exact_mut(g.width)
+                .enumerate()
+            {
+                let yc = (yc0 + i) as u64;
+                let yinv = suby as u64 - yc;
+                let seg = &mut row[x0..x0 + subx];
+                let mix = |px: P, xc: usize| {
+                    let v = px.bin(ctx.lut);
+                    let xc = xc as u64;
+                    let xinv = subx as u64 - xc;
+                    let top = xinv * u64::from(lu[v]) + xc * u64::from(ru[v]);
+                    let bottom = xinv * u64::from(lb[v]) + xc * u64::from(rb[v]);
+                    yinv * top + yc * bottom
+                };
+                // As clahe.c: a shift when num is a power of two (the same result, and much
+                // faster than a 64-bit division), else a division.
+                if num.is_power_of_two() {
+                    let shift = num.trailing_zeros();
+                    for (xc, px) in seg.iter_mut().enumerate() {
+                        *px = P::from_level(mix(*px, xc) >> shift);
+                    }
+                } else {
+                    for (xc, px) in seg.iter_mut().enumerate() {
+                        *px = P::from_level(mix(*px, xc) / num);
+                    }
+                }
+            }
+            x0 += subx;
+        }
+        r = end;
     }
-    true
+    Ok(())
 }
 
 #[cfg(test)]
