@@ -118,20 +118,21 @@ pub(crate) fn run<P: Pixel>(
     // Charge the working memory before any allocation: the mappings (u16), one u64 histogram
     // per thread, and the lookup table.
     let (min, max) = (u64::from(p.min), u64::from(p.max));
-    let threads = workers(limits.max_threads, nry, pixels);
-    let map_bytes = nrx
+    let fixed = nrx
         .checked_mul(nry)
         .and_then(|n| n.checked_mul(bins))
         .and_then(|n| n.checked_mul(2))
+        .and_then(|m| m.checked_add(size_of::<Lut>()))
         .ok_or(Error::LimitExceeded)?;
-    let charge = bins
-        .checked_mul(8 * threads)
-        .and_then(|h| h.checked_add(map_bytes))
-        .and_then(|c| c.checked_add(size_of::<Lut>()))
+    let hist_bytes = bins.checked_mul(8).ok_or(Error::LimitExceeded)?;
+    // What one thread needs decides the error; a tighter budget only lowers the thread count,
+    // so the result never depends on max_threads.
+    let spare = limits
+        .max_alloc
+        .checked_sub(fixed)
+        .filter(|&s| s >= hist_bytes)
         .ok_or(Error::LimitExceeded)?;
-    if charge > limits.max_alloc {
-        return Err(Error::LimitExceeded);
-    }
+    let threads = workers(limits.max_threads, nry, pixels).min(spare / hist_bytes);
 
     let lut = make_lut(min, max, bins)?;
     let (xsize, ysize) = (width / nrx, height / nry);

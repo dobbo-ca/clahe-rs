@@ -12,7 +12,7 @@ Every call takes `&Limits` and a cancel flag. There is no unlimited entry point.
 | `max` ≥ 256 (u8) or ≥ 65536 (u16), or `min >= max` | `InvalidRange` | -5, -6 (u16: ≥ 4096) |
 | `regions_x < 2` or `regions_y < 2` | `TooFewRegions` | -7 |
 | `clip_limit == 1.0`, or an empty image | `Ok`, image unchanged | returns 0 |
-| `regions_x * regions_y * bins * 2 + threads * bins * 8 + 131072 > max_alloc` | `LimitExceeded` | none |
+| `regions_x * regions_y * bins * 2 + bins * 8 + 131072 > max_alloc` (one thread's need; a smaller budget for more threads lowers the thread count instead) | `LimitExceeded` | none |
 | an allocation fails | `OutOfMemory` | -8 |
 | a region's histogram cannot hold its pixels under the clip limit | `ClipStall` | loops forever |
 | the cancel flag is set (checked about once per region row) | `Cancelled` | none |
