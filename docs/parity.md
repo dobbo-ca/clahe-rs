@@ -27,4 +27,13 @@ Error tokens: `too-many-regions` (-1, -2), `not-multiple` (-3, -4), `invalid-ran
 
 ## Results
 
-Filled in from the CI log of the parity run on `main`.
+CI run 48901926148 (2026-12-11), on x86_64 (`parity`) and arm64 (`parity-arm64`), each with 1
+thread and with the default thread count:
+
+| | Cases | `.out` | `.err` |
+|---|---:|---:|---:|
+| clahe.c | 800 | 595 | 205 |
+| this crate | 800 | 595 | 205 |
+
+All 800 results are byte-identical. Errors: 72 `too-many-regions`, 51 `clip-stall`, 33
+`too-few-regions`, 30 `not-multiple`, 19 `invalid-range`.
