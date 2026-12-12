@@ -281,11 +281,13 @@ fn region_row_maps<P: Pixel>(
     let mut maps = Vec::new();
     maps.try_reserve_exact(g.nrx * g.bins)
         .map_err(|_| Error::OutOfMemory)?;
+    let last = hist.len().saturating_sub(1);
     for rx in 0..g.nrx {
         hist.fill(0);
         for row in region_row.chunks_exact(g.width) {
             for px in &row[rx * g.xsize..][..g.xsize] {
-                hist[px.bin(lut)] += 1;
+                // The table gives bins below hist.len(); the min lets the compiler drop the check.
+                hist[px.bin(lut).min(last)] += 1;
             }
         }
         clip_histogram(hist, g.clip)?;
@@ -396,7 +398,8 @@ fn interpolate_row<P: Pixel>(
         let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
         let num = (subx * suby) as u64;
         let mix = |px: P, xc: usize| {
-            let v = px.bin(lut);
+            // The table gives bins below b; the min lets the compiler drop the four checks.
+            let v = px.bin(lut).min(b - 1);
             let xc = xc as u64;
             let xinv = subx as u64 - xc;
             let (lu, ru, lb, rb) = (
