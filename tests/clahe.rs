@@ -345,3 +345,26 @@ fn one_pixel_regions_and_empty_images() {
     let mut empty: Vec<u8> = Vec::new();
     clahe_u8(&mut empty, 0, 0, &p, &one_thread(), &no_cancel()).unwrap();
 }
+
+#[test]
+fn a_tight_budget_lowers_the_threads_not_the_result() {
+    let (w, h) = (1024, 768);
+    let img = image_u8(w, h, 8);
+    let p = Params {
+        regions_x: 8,
+        regions_y: 8,
+        ..Params::default()
+    };
+    // Exactly one thread's need: 8 * 8 * 128 u16 mappings, one histogram, the table.
+    let need = 8 * 8 * 128 * 2 + 128 * 8 + 65536 * 2;
+    let mut serial = img.clone();
+    clahe_u8(&mut serial, w, h, &p, &one_thread(), &no_cancel()).unwrap();
+    let mut tight = img.clone();
+    let l = Limits {
+        max_threads: 8,
+        max_alloc: need,
+        ..Limits::default()
+    };
+    clahe_u8(&mut tight, w, h, &p, &l, &no_cancel()).unwrap();
+    assert_eq!(tight, serial);
+}
