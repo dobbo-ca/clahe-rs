@@ -12,7 +12,7 @@ Every call takes `&Limits` and a cancel flag. There is no unlimited entry point.
 | `max` ≥ 256 (u8) or ≥ 65536 (u16), or `min >= max` | `InvalidRange` | -5, -6 (u16: ≥ 4096) |
 | `regions_x < 2` or `regions_y < 2` | `TooFewRegions` | -7 |
 | `clip_limit == 1.0`, or an empty image | `Ok`, image unchanged | returns 0 |
-| `regions_x * regions_y * bins * 2 + threads * bins * 8 + 262144 > max_alloc` | `LimitExceeded` | none |
+| `regions_x * regions_y * bins * 2 + threads * bins * 8 + 131072 > max_alloc` | `LimitExceeded` | none |
 | an allocation fails | `OutOfMemory` | -8 |
 | a region's histogram cannot hold its pixels under the clip limit | `ClipStall` | loops forever |
 | the cancel flag is set (checked about once per region row) | `Cancelled` | none |
@@ -21,5 +21,5 @@ On every error but `Cancelled`, the image is unchanged: phase 1 (the mappings) d
 
 `max_alloc` is enforced by charging the whole working set before the first allocation: the
 mappings (one `u16` per bin per region), one `u64` histogram per thread and the lookup table
-(one `u32` for each of the 65536 grey values, so a pixel needs no clamp or bounds check). Nothing
+(one `u16` for each of the 65536 grey values, so a pixel needs no clamp or bounds check). Nothing
 else scales with the input. The tests in `tests/clahe.rs` check the exact boundary.

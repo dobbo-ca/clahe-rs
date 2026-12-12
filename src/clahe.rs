@@ -16,7 +16,7 @@ use std::sync::{Barrier, OnceLock};
 
 /// The grey value to bin table, for every u16 (and so every u8) value: indexing it with a pixel
 /// needs no bounds check and no clamp.
-type Lut = [u32; 65536];
+type Lut = [u16; 65536];
 
 /// A grey pixel type.
 pub(crate) trait Pixel: Copy + Send + Sync {
@@ -215,7 +215,8 @@ fn make_lut(min: u64, max: u64, bins: usize) -> Result<Box<Lut>, Error> {
     lut.extend(
         (0..65536)
             .map(|v: u64| (v.clamp(min, max) - min) / bin_size)
-            .map(|b| b as u32),
+            // A bin is at most max - min, so it fits u16.
+            .map(|b| b as u16),
     );
     lut.into_boxed_slice()
         .try_into()
