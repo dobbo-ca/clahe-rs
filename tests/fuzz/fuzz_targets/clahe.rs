@@ -1,5 +1,6 @@
 //! Hostile parameters and pixels: every call returns (no panic, no hang, no allocation outside
-//! `max_alloc`), the output stays in `min..=max`, and 1 thread and 3 threads give the same result.
+//! `max_alloc`), the output stays in `min..=max`, and 1 thread, 3 threads and the scalar tier give
+//! the same result.
 #![no_main]
 
 use clahe::{Error, Limits, Params};
@@ -50,13 +51,24 @@ fuzz_target!(|data: &[u8]| {
     let mut three = src.clone();
     let r3 = run16(&mut three, w, h, &p, 3);
     assert_eq!(r1, r3);
+    // The scalar tier (the default tier is SIMD where the CPU has it).
+    let mut scalar = src.clone();
+    let l = Limits {
+        max_threads: 1,
+        max_alloc: 8 << 20,
+        max_pixels: 1 << 18,
+        ..Limits::default()
+    };
+    let rs = clahe::scalar::clahe_u16(&mut scalar, w, h, &p, &l, &AtomicBool::new(false));
+    assert_eq!(r1, rs);
     if r1.is_ok() {
         assert_eq!(one, three);
+        assert_eq!(one, scalar);
         if p.clip_limit != 1.0 {
             assert!(one.iter().all(|&v| v >= p.min && v <= p.max));
         }
     }
-    // The 8-bit path with the same parameters.
+    // The 8-bit path with the same parameters, both tiers.
     let mut small: Vec<u8> = src.iter().map(|&v| (v >> 8) as u8).collect();
     let l = Limits {
         max_threads: 2,
@@ -64,5 +76,11 @@ fuzz_target!(|data: &[u8]| {
         max_pixels: 1 << 18,
         ..Limits::default()
     };
-    let _ = clahe::clahe_u8(&mut small, w, h, &p, &l, &AtomicBool::new(false));
+    let mut small_scalar = small.clone();
+    let r8 = clahe::clahe_u8(&mut small, w, h, &p, &l, &AtomicBool::new(false));
+    let r8s = clahe::scalar::clahe_u8(&mut small_scalar, w, h, &p, &l, &AtomicBool::new(false));
+    assert_eq!(r8, r8s);
+    if r8.is_ok() {
+        assert_eq!(small, small_scalar);
+    }
 });

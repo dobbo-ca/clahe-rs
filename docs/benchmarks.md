@@ -28,6 +28,21 @@ Run 48905564496, Intel Xeon 6975P-C:
 
 With 2 vCPUs (one core, two hyper-threads) the second thread gains little.
 
+## AVX2 tier (2026-12-19)
+
+Run 50460241124, AMD EPYC 7763 (Zen 3), 4 threads. "Rust 1 thread" is the default tier (AVX2);
+the scalar column is the same binary with `CLAHE_SIMD=scalar`, in the same rounds.
+
+| Image | C ms | Rust 1 thread ms | Rust/C | Rust 4 threads ms | Rust scalar 1 thread ms | AVX2/scalar |
+|---|---:|---:|---:|---:|---:|---:|
+| u8 2048×2048, 8×8 regions, 256 bins | 13.98 | 13.49 | 0.97x | 5.58 | 16.52 | 0.82x |
+| u8 4096×4096, 16×16 regions, 128 bins | 55.64 | 52.36 | 0.94x | 21.07 | 64.42 | 0.81x |
+| u12 2048×2048, 8×8 regions, 4096 bins | 16.78 | 15.16 | 0.90x | 6.41 | 18.11 | 0.84x |
+| u12 4096×4096, 16×16 regions, 1024 bins | 58.80 | 55.99 | 0.95x | 22.35 | 68.56 | 0.82x |
+
+The tier does only the interpolation (phase 2); the histograms (phase 1) stay scalar. Design
+and limits: `safety.md`.
+
 ## What made it fast
 
 The first version took 1.15x to 1.62x of the C time. In order:
