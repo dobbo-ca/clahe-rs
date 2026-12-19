@@ -38,7 +38,11 @@
 //! failed allocation [`Error::OutOfMemory`]. Set the `cancel` flag from another thread to stop a
 //! call: it returns [`Error::Cancelled`]. The flag is checked about once per region row.
 
-#![forbid(unsafe_code)]
+#![deny(
+    unsafe_code,
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks
+)]
 #![cfg_attr(
     not(test),
     deny(
@@ -51,6 +55,9 @@
 )]
 
 mod clahe;
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod simd;
 
 use std::fmt;
 use std::sync::atomic::AtomicBool;
@@ -191,7 +198,15 @@ pub fn clahe_u8(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<(), Error> {
-    clahe::run(image, width, height, params, limits, cancel)
+    clahe::run(
+        image,
+        width,
+        height,
+        params,
+        limits,
+        cancel,
+        simd::enabled(),
+    )
 }
 
 /// CLAHE of a 16-bit image, in place. As [`clahe_u8`], with `params.max` up to 65535.
@@ -209,5 +224,60 @@ pub fn clahe_u16(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<(), Error> {
-    clahe::run(image, width, height, params, limits, cancel)
+    clahe::run(
+        image,
+        width,
+        height,
+        params,
+        limits,
+        cancel,
+        simd::enabled(),
+    )
+}
+
+/// The scalar tier only, for the differential fuzz target (`docs/fuzzing.md`). Not part of the
+/// API: it can change in any release.
+#[doc(hidden)]
+pub mod scalar {
+    use super::{AtomicBool, Error, Limits, Params, clahe};
+
+    pub fn clahe_u8(
+        image: &mut [u8],
+        width: usize,
+        height: usize,
+        params: &Params,
+        limits: &Limits,
+        cancel: &AtomicBool,
+    ) -> Result<(), Error> {
+        clahe::run(image, width, height, params, limits, cancel, false)
+    }
+
+    pub fn clahe_u16(
+        image: &mut [u16],
+        width: usize,
+        height: usize,
+        params: &Params,
+        limits: &Limits,
+        cancel: &AtomicBool,
+    ) -> Result<(), Error> {
+        clahe::run(image, width, height, params, limits, cancel, false)
+    }
+}
+
+/// No SIMD tier on this target: everything is scalar.
+#[cfg(not(target_arch = "x86_64"))]
+mod simd {
+    use crate::clahe::Cell;
+
+    pub(crate) fn enabled() -> bool {
+        false
+    }
+
+    pub(crate) fn row_u8(_: &mut [u8], _: &Cell) -> usize {
+        0
+    }
+
+    pub(crate) fn row_u16(_: &mut [u16], _: &Cell) -> usize {
+        0
+    }
 }

@@ -43,7 +43,7 @@ call uses one `std::thread::scope` and no shared pool. Thread stacks are not cha
 
 - [docs/limits.md](docs/limits.md): every limit and error
 - [docs/threading.md](docs/threading.md): how the work is split
-- [docs/safety.md](docs/safety.md): no `unsafe`, hostile input
+- [docs/safety.md](docs/safety.md): the AVX2 tier and its `unsafe`, hostile input
 - [docs/parity.md](docs/parity.md): the `clahe.c` oracle and its results
 - [docs/c-differences.md](docs/c-differences.md): where this crate differs from `clahe.c`
 - [docs/fuzzing.md](docs/fuzzing.md), [docs/benchmarks.md](docs/benchmarks.md)

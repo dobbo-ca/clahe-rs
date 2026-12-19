@@ -16,7 +16,7 @@ RUN --mount=type=cache,id=clahe-target,target=/src/target \
     cargo clippy --locked --all-targets -- -D warnings \
     && cargo clippy --locked --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
 RUN --mount=type=cache,id=clahe-target,target=/src/target \
-    cargo test --locked \
+    cargo test --locked && CLAHE_SIMD=scalar cargo test --locked \
     && cargo test --locked --release
 RUN --mount=type=cache,id=clahe-target,target=/src/target \
     cargo build --locked --release --target aarch64-unknown-linux-gnu

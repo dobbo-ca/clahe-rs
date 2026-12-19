@@ -16,7 +16,7 @@ use std::sync::{Barrier, OnceLock};
 
 /// The grey value to bin table, for every u16 (and so every u8) value: indexing it with a pixel
 /// needs no bounds check and no clamp.
-type Lut = [u16; 65536];
+pub(crate) type Lut = [u16; 65536];
 
 /// A grey pixel type.
 pub(crate) trait Pixel: Copy + Send + Sync {
@@ -25,6 +25,8 @@ pub(crate) trait Pixel: Copy + Send + Sync {
     fn bin(self, lut: &Lut) -> usize;
     /// `v` is at most `max`, so it always fits.
     fn from_level(v: u64) -> Self;
+    /// The SIMD tier on the start of one cell row: returns how many pixels it did (0 without one).
+    fn simd_row(seg: &mut [Self], c: &Cell) -> usize;
 }
 
 impl Pixel for u8 {
@@ -34,6 +36,9 @@ impl Pixel for u8 {
     }
     fn from_level(v: u64) -> Self {
         v as u8
+    }
+    fn simd_row(seg: &mut [Self], c: &Cell) -> usize {
+        crate::simd::row_u8(seg, c)
     }
 }
 
@@ -45,6 +50,22 @@ impl Pixel for u16 {
     fn from_level(v: u64) -> Self {
         v as u16
     }
+    fn simd_row(seg: &mut [Self], c: &Cell) -> usize {
+        crate::simd::row_u16(seg, c)
+    }
+}
+
+/// One row of one interpolation cell, for the SIMD tier. `num * max < 2^31` (checked by the caller).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) struct Cell<'a> {
+    pub lut: &'a Lut,
+    /// Per bin, the four mappings of the cell as u16: upper left, upper right, lower left, lower
+    /// right, from the low bits up.
+    pub quad: &'a [u64],
+    pub subx: u32,
+    pub yinv: u32,
+    pub yc: u32,
+    pub num: u32,
 }
 
 /// The checked geometry and parameters of one call.
@@ -72,6 +93,8 @@ struct Ctx<'a> {
     maps: &'a [OnceLock<Vec<u16>>],
     cancel: &'a AtomicBool,
     err: &'a OnceLock<Error>,
+    /// Use the SIMD tier where it can.
+    simd: bool,
 }
 
 pub(crate) fn run<P: Pixel>(
@@ -81,6 +104,7 @@ pub(crate) fn run<P: Pixel>(
     p: &Params,
     limits: &Limits,
     cancel: &AtomicBool,
+    simd: bool,
 ) -> Result<(), Error> {
     if width > limits.max_width || height > limits.max_height {
         return Err(Error::LimitExceeded);
@@ -163,6 +187,7 @@ pub(crate) fn run<P: Pixel>(
         maps: &maps,
         cancel,
         err: &err,
+        simd,
     };
 
     if threads == 1 {
@@ -258,7 +283,8 @@ fn work<P: Pixel>(band: &mut [P], k0: usize, ctx: &Ctx, barrier: Option<&Barrier
     if ctx.err.get().is_some() {
         return;
     }
-    if let Err(e) = interpolate_band(band, k0 * g.ysize, ctx) {
+    // The histogram is free now: interpolate_band packs the mappings of a cell into it.
+    if let Err(e) = interpolate_band(band, k0 * g.ysize, ctx, &mut hist) {
         let _ = ctx.err.set(e);
     }
 }
@@ -363,7 +389,12 @@ fn cell(pos: usize, size: usize, n: usize) -> (usize, usize, usize, usize) {
 /// `y0`. As clahe.c, cell by cell, so the four mappings of a cell stay in the L1 cache: the
 /// band's rows are grouped into runs that share the same two region rows, and each run is done
 /// one cell column at a time.
-fn interpolate_band<P: Pixel>(band: &mut [P], y0: usize, ctx: &Ctx) -> Result<(), Error> {
+fn interpolate_band<P: Pixel>(
+    band: &mut [P],
+    y0: usize,
+    ctx: &Ctx,
+    quad: &mut [u64],
+) -> Result<(), Error> {
     let g = ctx.g;
     let b = g.bins;
     let rows = band.len() / g.width;
@@ -391,6 +422,16 @@ fn interpolate_band<P: Pixel>(band: &mut [P], y0: usize, ctx: &Ctx) -> Result<()
             let (lu, ru) = (&mu[xl * b..][..b], &mu[xr * b..][..b]);
             let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
             let num = (subx * suby) as u64;
+            // The SIMD tier computes in 32-bit lanes: every sum is at most num * max.
+            let simd = ctx.simd && subx >= 8 && num.checked_mul(g.max).is_some_and(|s| s < 1 << 31);
+            if simd {
+                for (v, q) in quad.iter_mut().enumerate() {
+                    *q = u64::from(lu[v])
+                        | (u64::from(ru[v]) << 16)
+                        | (u64::from(lb[v]) << 32)
+                        | (u64::from(rb[v]) << 48);
+                }
+            }
             for (i, row) in band[r * g.width..end * g.width]
                 .chunks_exact_mut(g.width)
                 .enumerate()
@@ -398,6 +439,19 @@ fn interpolate_band<P: Pixel>(band: &mut [P], y0: usize, ctx: &Ctx) -> Result<()
                 let yc = (yc0 + i) as u64;
                 let yinv = suby as u64 - yc;
                 let seg = &mut row[x0..x0 + subx];
+                let done = if simd {
+                    let c = Cell {
+                        lut: ctx.lut,
+                        quad: &*quad,
+                        subx: subx as u32,
+                        yinv: yinv as u32,
+                        yc: yc as u32,
+                        num: num as u32,
+                    };
+                    P::simd_row(seg, &c)
+                } else {
+                    0
+                };
                 let mix = |px: P, xc: usize| {
                     let v = px.bin(ctx.lut);
                     let xc = xc as u64;
@@ -410,11 +464,11 @@ fn interpolate_band<P: Pixel>(band: &mut [P], y0: usize, ctx: &Ctx) -> Result<()
                 // faster than a 64-bit division), else a division.
                 if num.is_power_of_two() {
                     let shift = num.trailing_zeros();
-                    for (xc, px) in seg.iter_mut().enumerate() {
+                    for (xc, px) in seg.iter_mut().enumerate().skip(done) {
                         *px = P::from_level(mix(*px, xc) >> shift);
                     }
                 } else {
-                    for (xc, px) in seg.iter_mut().enumerate() {
+                    for (xc, px) in seg.iter_mut().enumerate().skip(done) {
                         *px = P::from_level(mix(*px, xc) / num);
                     }
                 }
@@ -512,6 +566,68 @@ mod tests {
             let lut = make_lut(min, max, bins).unwrap();
             assert!(lut.iter().all(|&v| (v as usize) < bins));
             assert_eq!(lut[min as usize], 0);
+        }
+    }
+
+    /// Both tiers on the same image: the same result and the same pixels.
+    fn tiers_agree<P: Pixel + PartialEq + std::fmt::Debug>(
+        img: &[P],
+        w: usize,
+        h: usize,
+        p: &Params,
+    ) {
+        let l = Limits {
+            max_threads: 1,
+            ..Limits::default()
+        };
+        let c = AtomicBool::new(false);
+        let mut scalar = img.to_vec();
+        let rs = run(&mut scalar, w, h, p, &l, &c, false);
+        let mut simd = img.to_vec();
+        let rv = run(&mut simd, w, h, p, &l, &c, true);
+        assert_eq!(rs, rv, "{w}x{h} {p:?}");
+        assert!(scalar == simd, "{w}x{h} {p:?}");
+    }
+
+    /// Cross-tier parity: cell widths around the 8-pixel lane count (tails, unaligned starts),
+    /// power-of-two and other cell sizes (shift and division), 8-bit and 16-bit, and 16-bit cells
+    /// with num * max >= 2^31, which stay scalar.
+    #[test]
+    fn simd_tier_matches_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        assert!(std::is_x86_feature_detected!("avx2"));
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut geo = vec![(2, 2, 256, 256, 65535)];
+        for _ in 0..300 {
+            let (nrx, nry) = (rng() % 5 + 2, rng() % 3 + 2);
+            let (xs, ys) = (rng() % 40 + 1, rng() % 12 + 1);
+            let max = [255, 4095, 65535, 1 + rng() % 65535][(rng() % 4) as usize];
+            geo.push((nrx, nry, xs, ys, max));
+        }
+        for (nrx, nry, xs, ys, max) in geo {
+            let (w, h) = ((nrx * xs) as usize, (nry * ys) as usize);
+            let p = Params {
+                regions_x: nrx as u32,
+                regions_y: nry as u32,
+                bins: (rng() % 300 + 1) as u32,
+                clip_limit: (rng() % 60) as f32 / 10.0,
+                min: 0,
+                max: max as u16,
+            };
+            let img: Vec<u16> = (0..w * h).map(|_| (rng() % (max + 1)) as u16).collect();
+            tiers_agree(&img, w, h, &p);
+            let p8 = Params {
+                max: p.max.min(255),
+                ..p
+            };
+            let img8: Vec<u8> = img.iter().map(|&v| v as u8).collect();
+            tiers_agree(&img8, w, h, &p8);
         }
     }
 }
