@@ -12,3 +12,7 @@ exclude = ["tests/fuzz", "tests/parity", ".github"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+# Tests run optimized; overflow checks and debug assertions stay on.
+[profile.test]
+opt-level = 2
