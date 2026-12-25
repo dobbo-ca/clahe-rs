@@ -1,7 +1,5 @@
 name: ci
 on:
-  pull_request: {}
-  push: { branches: [main] }
   workflow_dispatch: {}
   workflow_call:
     inputs:
@@ -16,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   # The checks run inside .github/ci/Dockerfile with BuildKit. The layers are saved to the Actions
-  # cache, one scope per job. A PR needs `test`; arm64, parity and parity-arm64 run on main, on
-  # /ci (pr.yml) and on workflow_dispatch.
+  # cache, one scope per job. All jobs run on /ci (pr.yml) and on workflow_dispatch; ci-cache.yml
+  # warms the toolchain and C oracle layers on main.
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -38,12 +36,10 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=clahe-rs-test
-          # Only main and dispatch runs export: a PR's cache is scoped to its ref, and a /ci run
-          # (issue_comment) runs PR code.
-          cache-to: ${{ github.event_name != 'pull_request' && github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=clahe-rs-test' || '' }}
+          # Only dispatch runs export: a /ci run (issue_comment) runs PR code.
+          cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=clahe-rs-test' || '' }}
 
   arm64:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -66,7 +62,6 @@ jobs:
           cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=clahe-rs-arm64' || '' }}
 
   parity:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -85,12 +80,13 @@ jobs:
           target: parity
           push: false
           outputs: type=cacheonly
-          cache-from: type=gha,scope=clahe-rs-parity
+          cache-from: |
+            type=gha,scope=clahe-rs-parity
+            type=gha,scope=clahe-rs-test
           cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=clahe-rs-parity' || '' }}
 
   # The same stage on a native arm64 runner: clahe.c and the Rust oracle both built for aarch64.
   parity-arm64:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
@@ -109,5 +105,7 @@ jobs:
           target: parity
           push: false
           outputs: type=cacheonly
-          cache-from: type=gha,scope=clahe-rs-parity-arm64
+          cache-from: |
+            type=gha,scope=clahe-rs-parity-arm64
+            type=gha,scope=clahe-rs-arm64
           cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=clahe-rs-parity-arm64' || '' }}

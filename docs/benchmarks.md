@@ -1,6 +1,6 @@
 # Benchmarks
 
-`.github/workflows/bench.yml` (push to `main` and `workflow_dispatch`) runs `clahe.c` (gcc -O2)
+`.github/workflows/bench.yml` (`workflow_dispatch`) runs `clahe.c` (gcc -O2)
 and `examples/bench.rs` in one container on the same images (`tests/parity/bench.sh`). Three
 rounds, C and Rust in turn; each number is the best of 7 runs in each of the 3 rounds, in ms. Rust
 runs with 1 thread and with the default thread count. Runners are GitHub-hosted `ubuntu-24.04`
