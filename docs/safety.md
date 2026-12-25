@@ -12,9 +12,10 @@ The kernels are safe `#[target_feature(enable = "avx2")]` functions. `unsafe` is
 | Where | What | Why it is sound |
 |---|---|---|
 | `row_u8`, `row_u16` | call the AVX2 kernels | `is_x86_feature_detected!("avx2")` returned true (cached once) |
-| `mem::load8_*`, `mem::store8_*` | 8-pixel loads and stores | the argument is a `&[u8; 8]` / `&[u16; 8]`, from `as_chunks_mut` |
-| `mem::gather_lut` | the grey value to bin table | the pixel is masked to 16 bits; the table is read as 32768 u32 words, so the word index is at most 32767 |
-| `mem::gather_quad` | the four mappings of a bin | each index is clamped to `len - 1` and to `i32::MAX` before the gather |
+| `mem::store8_*` | 8-pixel stores | the argument is a `&mut [u8; 8]` / `&mut [u16; 8]`, from `as_chunks_mut` |
+
+The loads are safe code: each pixel's four mappings are read from the cell table by index (by the
+pixel itself for 8-bit, through the grey value to bin table for 16-bit).
 
 The caller checks the arithmetic in safe code before it uses the tier for a cell: the cell is at
 least 8 pixels wide and `num * max < 2^31` (`num` = cell width × cell height), so no 32-bit lane
