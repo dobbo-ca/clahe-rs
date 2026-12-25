@@ -22,6 +22,9 @@ pub(crate) type Lut = [u16; 65536];
 pub(crate) trait Pixel: Copy + Send + Sync {
     /// Number of grey levels; `max` must be below it (`uiNR_OF_GREY` of `clahe.c`).
     const LEVELS: u32;
+    /// The SIMD tier's cell table ([`Cell::quad`]) is indexed by the pixel itself, not by its bin:
+    /// the grey value to bin table is applied once, when the cell table is filled.
+    const DIRECT: bool;
     fn bin(self, lut: &Lut) -> usize;
     /// `v` is at most `max`, so it always fits.
     fn from_level(v: u64) -> Self;
@@ -31,6 +34,7 @@ pub(crate) trait Pixel: Copy + Send + Sync {
 
 impl Pixel for u8 {
     const LEVELS: u32 = 256;
+    const DIRECT: bool = true;
     fn bin(self, lut: &Lut) -> usize {
         lut[usize::from(self)] as usize
     }
@@ -44,6 +48,7 @@ impl Pixel for u8 {
 
 impl Pixel for u16 {
     const LEVELS: u32 = 65536;
+    const DIRECT: bool = false;
     fn bin(self, lut: &Lut) -> usize {
         lut[usize::from(self)] as usize
     }
@@ -59,8 +64,8 @@ impl Pixel for u16 {
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) struct Cell<'a> {
     pub lut: &'a Lut,
-    /// Per bin, the four mappings of the cell as u16: upper left, upper right, lower left, lower
-    /// right, from the low bits up.
+    /// Per bin (per grey value if [`Pixel::DIRECT`]), the four mappings of the cell as u16: upper
+    /// left, upper right, lower left, lower right, from the low bits up.
     pub quad: &'a [u64],
     pub subx: u32,
     pub yinv: u32,
@@ -283,7 +288,7 @@ fn work<P: Pixel>(band: &mut [P], k0: usize, ctx: &Ctx, barrier: Option<&Barrier
     if ctx.err.get().is_some() {
         return;
     }
-    // The histogram is free now: interpolate_band packs the mappings of a cell into it.
+    // The histogram is free now: interpolate_band packs the mappings of a 16-bit cell into it.
     if let Err(e) = interpolate_band(band, k0 * g.ysize, ctx, &mut hist) {
         let _ = ctx.err.set(e);
     }
@@ -398,6 +403,9 @@ fn interpolate_band<P: Pixel>(
     let g = ctx.g;
     let b = g.bins;
     let rows = band.len() / g.width;
+    // An 8-bit cell table has one entry per grey value, whatever the bin count.
+    let mut by_value = [0u64; 256];
+    let quad: &mut [u64] = if P::DIRECT { &mut by_value } else { quad };
     let mut r = 0;
     while r < rows {
         if ctx.cancel.load(Ordering::Relaxed) {
@@ -422,10 +430,19 @@ fn interpolate_band<P: Pixel>(
             let (lu, ru) = (&mu[xl * b..][..b], &mu[xr * b..][..b]);
             let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
             let num = (subx * suby) as u64;
-            // The SIMD tier computes in 32-bit lanes: every sum is at most num * max.
-            let simd = ctx.simd && subx >= 8 && num.checked_mul(g.max).is_some_and(|s| s < 1 << 31);
+            // The SIMD tier computes in 32-bit lanes: every sum is at most num * max. A cell with
+            // fewer pixels than the 256 entries of an 8-bit table does not repay filling it.
+            let simd = ctx.simd
+                && subx >= 8
+                && (!P::DIRECT || num >= 256)
+                && num.checked_mul(g.max).is_some_and(|s| s < 1 << 31);
             if simd {
-                for (v, q) in quad.iter_mut().enumerate() {
+                for (k, q) in quad.iter_mut().enumerate() {
+                    let v = if P::DIRECT {
+                        usize::from(ctx.lut[k])
+                    } else {
+                        k
+                    };
                     *q = u64::from(lu[v])
                         | (u64::from(ru[v]) << 16)
                         | (u64::from(lb[v]) << 32)
@@ -603,7 +620,12 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let mut geo = vec![(2, 2, 256, 256, 65535)];
+        // The last two have 8-bit cells of 256 pixels and more, which the SIMD tier takes.
+        let mut geo = vec![
+            (2, 2, 256, 256, 65535),
+            (3, 2, 33, 40, 255),
+            (2, 3, 24, 32, 255),
+        ];
         for _ in 0..300 {
             let (nrx, nry) = (rng() % 5 + 2, rng() % 3 + 2);
             let (xs, ys) = (rng() % 40 + 1, rng() % 12 + 1);
