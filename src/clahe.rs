@@ -23,6 +23,10 @@ pub(crate) trait Pixel: Copy + Send + Sync {
     /// Number of grey levels; `max` must be below it (`uiNR_OF_GREY` of `clahe.c`).
     const LEVELS: u32;
     fn bin(self, lut: &Lut) -> usize;
+    /// Adds the pixels of `rows` to their bins in `hist`.
+    fn count<'a>(rows: impl Iterator<Item = &'a [Self]>, lut: &Lut, hist: &mut [u64])
+    where
+        Self: 'a;
     /// `v` is at most `max`, so it always fits.
     fn from_level(v: u64) -> Self;
     /// The SIMD tier on the start of one cell row: returns how many pixels it did (0 without one).
@@ -33,6 +37,27 @@ impl Pixel for u8 {
     const LEVELS: u32 = 256;
     fn bin(self, lut: &Lut) -> usize {
         lut[usize::from(self)] as usize
+    }
+    fn count<'a>(rows: impl Iterator<Item = &'a [u8]>, lut: &Lut, hist: &mut [u64]) {
+        // Count the raw values first, so the lookup table is read once per value, not once per
+        // pixel; in four tables, so equal neighbours do not wait for each other's store.
+        let mut t = [[0u64; 256]; 4];
+        for row in rows {
+            let (fours, rest) = row.as_chunks::<4>();
+            for &[a, b, c, d] in fours {
+                t[0][usize::from(a)] += 1;
+                t[1][usize::from(b)] += 1;
+                t[2][usize::from(c)] += 1;
+                t[3][usize::from(d)] += 1;
+            }
+            for &a in rest {
+                t[0][usize::from(a)] += 1;
+            }
+        }
+        for v in 0..=u8::MAX {
+            let i = usize::from(v);
+            hist[v.bin(lut)] += t[0][i] + t[1][i] + t[2][i] + t[3][i];
+        }
     }
     fn from_level(v: u64) -> Self {
         v as u8
@@ -46,6 +71,13 @@ impl Pixel for u16 {
     const LEVELS: u32 = 65536;
     fn bin(self, lut: &Lut) -> usize {
         lut[usize::from(self)] as usize
+    }
+    fn count<'a>(rows: impl Iterator<Item = &'a [u16]>, lut: &Lut, hist: &mut [u64]) {
+        for row in rows {
+            for px in row {
+                hist[px.bin(lut)] += 1;
+            }
+        }
     }
     fn from_level(v: u64) -> Self {
         v as u16
@@ -302,11 +334,10 @@ fn region_row_maps<P: Pixel>(
         .map_err(|_| Error::OutOfMemory)?;
     for rx in 0..g.nrx {
         hist.fill(0);
-        for row in region_row.chunks_exact(g.width) {
-            for px in &row[rx * g.xsize..][..g.xsize] {
-                hist[px.bin(lut)] += 1;
-            }
-        }
+        let rows = region_row
+            .chunks_exact(g.width)
+            .map(|row| &row[rx * g.xsize..][..g.xsize]);
+        P::count(rows, lut, hist);
         clip_histogram(hist, g.clip)?;
         map_histogram(hist, g.min, g.max, g.npix);
         // A mapped value is at most max, a u16.
