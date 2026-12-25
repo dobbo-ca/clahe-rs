@@ -63,7 +63,11 @@ fn row_u16_avx2(seg: &mut [u16], c: &Cell) -> usize {
     let (chunks, _) = seg.as_chunks_mut::<8>();
     let n = chunks.len();
     for (i, ch) in chunks.iter_mut().enumerate() {
-        let out = mix8(ch.map(|px| c.quad[usize::from(c.lut[usize::from(px)])]), i * 8, c);
+        let out = mix8(
+            ch.map(|px| c.quad[usize::from(c.lut[usize::from(px)])]),
+            i * 8,
+            c,
+        );
         let w = _mm256_permute4x64_epi64::<0b1000>(_mm256_packus_epi32(out, out));
         mem::store8_u16(ch, _mm256_castsi256_si128(w));
     }
