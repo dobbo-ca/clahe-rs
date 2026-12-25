@@ -64,8 +64,8 @@ impl Pixel for u16 {
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) struct Cell<'a> {
     pub lut: &'a Lut,
-    /// Per bin (per grey value if [`Pixel::DIRECT`]), the four mappings of the cell as u16: upper left, upper right, lower
-    /// left, lower right, from the low bits up.
+    /// Per bin (per grey value if [`Pixel::DIRECT`]), the four mappings of the cell as u16: upper
+    /// left, upper right, lower left, lower right, from the low bits up.
     pub quad: &'a [u64],
     pub subx: u32,
     pub yinv: u32,
@@ -430,8 +430,12 @@ fn interpolate_band<P: Pixel>(
             let (lu, ru) = (&mu[xl * b..][..b], &mu[xr * b..][..b]);
             let (lb, rb) = (&mb[xl * b..][..b], &mb[xr * b..][..b]);
             let num = (subx * suby) as u64;
-            // The SIMD tier computes in 32-bit lanes: every sum is at most num * max.
-            let simd = ctx.simd && subx >= 8 && num.checked_mul(g.max).is_some_and(|s| s < 1 << 31);
+            // The SIMD tier computes in 32-bit lanes: every sum is at most num * max. A cell with
+            // fewer pixels than the 256 entries of an 8-bit table does not repay filling it.
+            let simd = ctx.simd
+                && subx >= 8
+                && (!P::DIRECT || num >= 256)
+                && num.checked_mul(g.max).is_some_and(|s| s < 1 << 31);
             if simd {
                 for (k, q) in quad.iter_mut().enumerate() {
                     let v = if P::DIRECT {
@@ -616,7 +620,12 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let mut geo = vec![(2, 2, 256, 256, 65535)];
+        // The last two have 8-bit cells of 256 pixels and more, which the SIMD tier takes.
+        let mut geo = vec![
+            (2, 2, 256, 256, 65535),
+            (3, 2, 33, 40, 255),
+            (2, 3, 24, 32, 255),
+        ];
         for _ in 0..300 {
             let (nrx, nry) = (rng() % 5 + 2, rng() % 3 + 2);
             let (xs, ys) = (rng() % 40 + 1, rng() % 12 + 1);
