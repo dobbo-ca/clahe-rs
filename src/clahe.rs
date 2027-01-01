@@ -12,7 +12,7 @@
 
 use crate::{Error, Limits, Params};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Barrier, OnceLock};
+use std::sync::{Barrier, OnceLock, mpsc};
 
 /// The grey value to bin table, for every u16 (and so every u8) value: indexing it with a pixel
 /// needs no bounds check and no clamp.
@@ -185,14 +185,15 @@ pub(crate) fn run<P: Pixel>(
     }
     let bins = if p.bins == 0 { 128 } else { p.bins as usize };
 
-    // Charge the working memory before any allocation: the mappings (u16), one u64 histogram
-    // per thread, and the lookup table.
+    // Charge the working memory before any allocation: the mappings (u16), the table with one
+    // entry per region row that holds them, one u64 histogram per thread, and the lookup table.
     let (min, max) = (u64::from(p.min), u64::from(p.max));
     let fixed = nrx
         .checked_mul(nry)
         .and_then(|n| n.checked_mul(bins))
         .and_then(|n| n.checked_mul(2))
         .and_then(|m| m.checked_add(size_of::<Lut>()))
+        .and_then(|m| m.checked_add(nry.checked_mul(size_of::<OnceLock<Vec<u16>>>())?))
         .ok_or(Error::LimitExceeded)?;
     let hist_bytes = bins.checked_mul(8).ok_or(Error::LimitExceeded)?;
     // What one thread needs decides the error; a tighter budget only lowers the thread count,
@@ -225,7 +226,10 @@ pub(crate) fn run<P: Pixel>(
         npix,
     };
 
-    let maps: Vec<OnceLock<Vec<u16>>> = (0..nry).map(|_| OnceLock::new()).collect();
+    let mut maps = Vec::new();
+    maps.try_reserve_exact(nry)
+        .map_err(|_| Error::OutOfMemory)?;
+    maps.resize_with(nry, OnceLock::new);
     let err = OnceLock::new();
     let ctx = Ctx {
         g: &g,
@@ -239,28 +243,40 @@ pub(crate) fn run<P: Pixel>(
     if threads == 1 {
         work(image, 0, &ctx, None);
     } else {
-        // Whole region rows per thread, as even as possible.
-        let band_len = ysize * width;
-        let mut bands = Vec::with_capacity(threads);
-        let (mut rest, mut k0) = (image, 0);
-        for i in 0..threads {
-            let rows = nry / threads + usize::from(i < nry % threads);
-            let (band, r) = rest.split_at_mut(rows * band_len);
-            bands.push((band, k0));
-            (rest, k0) = (r, k0 + rows);
-        }
-        let barrier = Barrier::new(threads);
+        let barrier = OnceLock::new();
         // ponytail: one scope per call, no shared pool; add a pool if the bench shows the spawns.
         std::thread::scope(|s| {
-            let mut bands = bands.into_iter();
-            let first = bands.next();
-            for (band, k0) in bands {
+            // Start the workers first: if the OS refuses a thread, the call continues with the
+            // ones it has. Each worker waits for its band, so the barrier and the split can count
+            // the threads that exist.
+            let mut workers = Vec::with_capacity(threads - 1);
+            for _ in 1..threads {
+                let (tx, rx) = mpsc::channel::<(&mut [P], usize)>();
                 let (ctx, barrier) = (&ctx, &barrier);
-                s.spawn(move || work(band, k0, ctx, Some(barrier)));
+                let worker = move || {
+                    if let Ok((band, k0)) = rx.recv() {
+                        work(band, k0, ctx, barrier.get());
+                    }
+                };
+                if std::thread::Builder::new().spawn_scoped(s, worker).is_err() {
+                    break;
+                }
+                workers.push(tx);
             }
-            if let Some((band, k0)) = first {
-                work(band, k0, &ctx, Some(&barrier));
+            let threads = workers.len() + 1;
+            let barrier = barrier.get_or_init(|| Barrier::new(threads));
+            // Whole region rows per thread, as even as possible.
+            let band_len = ysize * width;
+            let (mut rest, mut k0) = (image, 0);
+            for (i, tx) in workers.into_iter().enumerate() {
+                let rows = nry / threads + usize::from(i < nry % threads);
+                let (band, r) = rest.split_at_mut(rows * band_len);
+                // The worker is blocked in recv, so the send cannot fail.
+                let _ = tx.send((band, k0));
+                (rest, k0) = (r, k0 + rows);
             }
+            // The last band, for the calling thread.
+            work(rest, k0, &ctx, Some(barrier));
         });
     }
     match err.into_inner() {
@@ -379,23 +395,35 @@ fn clip_histogram(hist: &mut [u64], clip: u64) -> Result<(), Error> {
             *b += incr;
         }
     }
+    // Every unit handed out below uses one unit of room, so too little room is a stall, and it
+    // shows before any work. clahe.c loops forever then.
+    let room = hist
+        .iter()
+        .fold(0u64, |room, &b| room.saturating_add(clip.saturating_sub(b)));
+    if room < excess {
+        return Err(Error::ClipStall);
+    }
     // Hand out the rest one by one, in strides over the bins, from every start bin in turn.
     while excess > 0 {
-        // Each pass visits every bin, so it makes progress if and only if a bin is below the
-        // clip limit. clahe.c loops forever when none is.
-        if !hist.iter().any(|&b| b < clip) {
+        // The last bin with room. The bins after it are full and stay full, so the passes stop
+        // there: a walk over them does nothing, and made a pass cost bins^2 when only low bins
+        // had room.
+        let Some(mut last) = hist.iter().rposition(|&b| b < clip) else {
             return Err(Error::ClipStall);
-        }
+        };
         let mut start = 0;
-        while excess > 0 && start < hist.len() {
+        while excess > 0 && start <= last {
             let step = ((n / excess) as usize).max(1);
             let mut i = start;
-            while i < hist.len() && excess > 0 {
+            while i <= last && excess > 0 {
                 if hist[i] < clip {
                     hist[i] += 1;
                     excess -= 1;
                 }
                 i += step;
+            }
+            while last > 0 && hist[last] >= clip {
+                last -= 1;
             }
             start += 1;
         }
@@ -596,6 +624,93 @@ mod tests {
         // 4 bins of at most 1 cannot hold 10 pixels.
         let mut hist = vec![10, 0, 0, 0];
         assert_eq!(clip_histogram(&mut hist, 1), Err(Error::ClipStall));
+    }
+
+    /// `clip_histogram` without its two shortcuts: every start bin walks the whole table, and a
+    /// stall shows only when no bin has room.
+    fn clip_full_walk(hist: &mut [u64], clip: u64) -> Result<(), Error> {
+        let n = hist.len() as u64;
+        let mut excess: u64 = hist.iter().map(|&b| b.saturating_sub(clip)).sum();
+        let incr = excess / n;
+        let upper = clip.wrapping_sub(incr);
+        for b in hist.iter_mut() {
+            if *b > clip {
+                *b = clip;
+            } else if *b > upper {
+                excess = excess.wrapping_sub(*b - upper);
+                *b = clip;
+            } else {
+                excess = excess.wrapping_sub(incr);
+                *b += incr;
+            }
+        }
+        while excess > 0 {
+            if !hist.iter().any(|&b| b < clip) {
+                return Err(Error::ClipStall);
+            }
+            let mut start = 0;
+            while excess > 0 && start < hist.len() {
+                let step = ((n / excess) as usize).max(1);
+                let mut i = start;
+                while i < hist.len() && excess > 0 {
+                    if hist[i] < clip {
+                        hist[i] += 1;
+                        excess -= 1;
+                    }
+                    i += step;
+                }
+                start += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Parity of the shortcuts, with room mostly in the low bins: that is where they skip work.
+    #[test]
+    fn clip_matches_the_full_walk() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut ok, mut stall) = (0, 0);
+        for _ in 0..20_000 {
+            let bins = (rng() % 200) as usize + 1;
+            let clip = rng() % 50 + 1;
+            let low = rng() as usize % bins + 1;
+            let spill = rng() % (clip * low as u64 * 2);
+            let mut hist: Vec<u64> = (0..bins)
+                .map(|i| if i < low { rng() % (clip + 1) } else { clip })
+                .collect();
+            hist[rng() as usize % bins] += spill;
+            let mut full = hist.clone();
+            let r = clip_histogram(&mut hist, clip);
+            assert_eq!(r, clip_full_walk(&mut full, clip));
+            if r.is_ok() {
+                assert_eq!(hist, full);
+                ok += 1;
+            } else {
+                stall += 1;
+            }
+        }
+        assert!(ok > 1000 && stall > 1000, "{ok} {stall}");
+    }
+
+    /// The worst case that ends in success: 65536 bins, room in the first 256 only, and an excess
+    /// equal to the room. 16 regions of it took over 20 s with the full walk.
+    #[test]
+    fn clip_with_room_in_low_bins_is_fast() {
+        let t = std::time::Instant::now();
+        for _ in 0..16 {
+            let mut hist = vec![64u64; 65536];
+            hist[..256].fill(0);
+            hist[65535] += 256 * 64;
+            assert_eq!(clip_histogram(&mut hist, 64), Ok(()));
+            assert!(hist.iter().all(|&b| b == 64));
+        }
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     }
 
     #[test]

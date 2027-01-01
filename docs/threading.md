@@ -10,7 +10,8 @@ One `std::thread::scope` per call; safe Rust only.
   the region row above and below, which it reads from the `OnceLock`s.
 
 Thread count: `min(max_threads, regions_y, pixels / 65536)`, at least 1. `max_threads = 1` (or
-an image under 128 Ki pixels) runs on the calling thread and spawns nothing. The output is
+an image under 128 Ki pixels) runs on the calling thread and spawns nothing. If the OS refuses a
+thread, the call continues with the threads it has. The output is
 identical for every thread count: `tests/clahe.rs` checks 1, 2, 3, 5, 8 and 16 threads, the
 parity job runs the C inputs with 1 thread and with the default, and the fuzz target compares 1
 and 3 threads.

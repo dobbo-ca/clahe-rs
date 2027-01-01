@@ -1,5 +1,7 @@
 use clahe::{Error, Limits, Params, clahe_u8, clahe_u16};
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 fn rng(seed: &mut u64) -> u64 {
     *seed ^= *seed << 13;
@@ -15,6 +17,9 @@ fn image_u8(w: usize, h: usize, seed: u64) -> Vec<u8> {
         .map(|i| ((i % w) as u64 * 2 + rng(&mut s) % 40).min(255) as u8)
         .collect()
 }
+
+/// One entry of the table of region rows, charged to `max_alloc`.
+const ROW: usize = size_of::<OnceLock<Vec<u16>>>();
 
 fn no_cancel() -> AtomicBool {
     AtomicBool::new(false)
@@ -167,8 +172,9 @@ fn limits_are_enforced() {
         Err(Error::TooManyRegions)
     );
     assert_eq!(img, before);
-    // u16 mappings, one u64 histogram (one thread) and the 65536-entry u16 table.
-    let need = 4 * 4 * 128 * 2 + 128 * 8 + 65536 * 2;
+    // u16 mappings, their table (4 region rows), one u64 histogram (one thread) and the
+    // 65536-entry u16 table.
+    let need = 4 * 4 * 128 * 2 + 4 * ROW + 128 * 8 + 65536 * 2;
     let short = Limits {
         max_alloc: need - 1,
         ..one_thread()
@@ -222,6 +228,33 @@ fn clip_stall_is_an_error_and_keeps_the_image() {
         Err(Error::ClipStall)
     );
     assert_eq!(img, before);
+}
+
+/// 2 x 2 regions of 4080 x 257; each holds every grey value 1..=65535 sixteen times and no 0, so
+/// only bin 0 has room at the end. The redistribution took about bins^2 / 2 steps per unit there.
+#[test]
+fn clip_redistribution_is_not_quadratic_in_bins() {
+    let (rw, rh) = (4080, 257); // rw * rh == 16 * 65535
+    let (w, h) = (2 * rw, 2 * rh);
+    let mut img: Vec<u16> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w % rw, i / w % rh);
+            ((y * rw + x) % 65535 + 1) as u16
+        })
+        .collect();
+    let p = Params {
+        regions_x: 2,
+        regions_y: 2,
+        bins: 65536,
+        clip_limit: 0.94,
+        min: 0,
+        max: 65535,
+    };
+    let t = Instant::now();
+    let r = clahe_u16(&mut img, w, h, &p, &one_thread(), &no_cancel());
+    assert_eq!(r, Err(Error::ClipStall));
+    // Milliseconds now; many seconds before.
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
 #[test]
@@ -355,8 +388,9 @@ fn a_tight_budget_lowers_the_threads_not_the_result() {
         regions_y: 8,
         ..Params::default()
     };
-    // Exactly one thread's need: 8 * 8 * 128 u16 mappings, one histogram, the table.
-    let need = 8 * 8 * 128 * 2 + 128 * 8 + 65536 * 2;
+    // Exactly one thread's need: 8 * 8 * 128 u16 mappings, their table (8 region rows), one
+    // histogram, the lookup table.
+    let need = 8 * 8 * 128 * 2 + 8 * ROW + 128 * 8 + 65536 * 2;
     let mut serial = img.clone();
     clahe_u8(&mut serial, w, h, &p, &one_thread(), &no_cancel()).unwrap();
     let mut tight = img.clone();
