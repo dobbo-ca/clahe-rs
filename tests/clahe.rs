@@ -1,4 +1,5 @@
 use clahe::{Error, Limits, Params, clahe_u8, clahe_u16};
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,9 @@ fn image_u8(w: usize, h: usize, seed: u64) -> Vec<u8> {
         .map(|i| ((i % w) as u64 * 2 + rng(&mut s) % 40).min(255) as u8)
         .collect()
 }
+
+/// One entry of the table of region rows, charged to `max_alloc`.
+const ROW: usize = size_of::<OnceLock<Vec<u16>>>();
 
 fn no_cancel() -> AtomicBool {
     AtomicBool::new(false)
@@ -168,8 +172,9 @@ fn limits_are_enforced() {
         Err(Error::TooManyRegions)
     );
     assert_eq!(img, before);
-    // u16 mappings, one u64 histogram (one thread) and the 65536-entry u16 table.
-    let need = 4 * 4 * 128 * 2 + 128 * 8 + 65536 * 2;
+    // u16 mappings, their table (4 region rows), one u64 histogram (one thread) and the
+    // 65536-entry u16 table.
+    let need = 4 * 4 * 128 * 2 + 4 * ROW + 128 * 8 + 65536 * 2;
     let short = Limits {
         max_alloc: need - 1,
         ..one_thread()
@@ -383,8 +388,9 @@ fn a_tight_budget_lowers_the_threads_not_the_result() {
         regions_y: 8,
         ..Params::default()
     };
-    // Exactly one thread's need: 8 * 8 * 128 u16 mappings, one histogram, the table.
-    let need = 8 * 8 * 128 * 2 + 128 * 8 + 65536 * 2;
+    // Exactly one thread's need: 8 * 8 * 128 u16 mappings, their table (8 region rows), one
+    // histogram, the lookup table.
+    let need = 8 * 8 * 128 * 2 + 8 * ROW + 128 * 8 + 65536 * 2;
     let mut serial = img.clone();
     clahe_u8(&mut serial, w, h, &p, &one_thread(), &no_cancel()).unwrap();
     let mut tight = img.clone();

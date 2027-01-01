@@ -185,14 +185,15 @@ pub(crate) fn run<P: Pixel>(
     }
     let bins = if p.bins == 0 { 128 } else { p.bins as usize };
 
-    // Charge the working memory before any allocation: the mappings (u16), one u64 histogram
-    // per thread, and the lookup table.
+    // Charge the working memory before any allocation: the mappings (u16), the table with one
+    // entry per region row that holds them, one u64 histogram per thread, and the lookup table.
     let (min, max) = (u64::from(p.min), u64::from(p.max));
     let fixed = nrx
         .checked_mul(nry)
         .and_then(|n| n.checked_mul(bins))
         .and_then(|n| n.checked_mul(2))
         .and_then(|m| m.checked_add(size_of::<Lut>()))
+        .and_then(|m| m.checked_add(nry.checked_mul(size_of::<OnceLock<Vec<u16>>>())?))
         .ok_or(Error::LimitExceeded)?;
     let hist_bytes = bins.checked_mul(8).ok_or(Error::LimitExceeded)?;
     // What one thread needs decides the error; a tighter budget only lowers the thread count,
@@ -225,7 +226,10 @@ pub(crate) fn run<P: Pixel>(
         npix,
     };
 
-    let maps: Vec<OnceLock<Vec<u16>>> = (0..nry).map(|_| OnceLock::new()).collect();
+    let mut maps = Vec::new();
+    maps.try_reserve_exact(nry)
+        .map_err(|_| Error::OutOfMemory)?;
+    maps.resize_with(nry, OnceLock::new);
     let err = OnceLock::new();
     let ctx = Ctx {
         g: &g,

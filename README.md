@@ -29,7 +29,7 @@ clahe::clahe_u8(&mut image, width, height, &params, &limits, &AtomicBool::new(fa
 
 | Field | Default | Meaning |
 |---|---|---|
-| `max_alloc` | 256 MiB | Peak working memory of one call, all threads together (region mappings and lookup table), charged before allocation. The image is the caller's and is not charged. |
+| `max_alloc` | 256 MiB | Peak working memory of one call, all threads together (region mappings, one histogram per thread and lookup table), charged before allocation. The image is the caller's and is not charged. |
 | `max_threads` | `available_parallelism()` | Most OS threads per call, the caller's included. `1` spawns no thread. |
 | `max_width`, `max_height` | 1 << 20 | Image size in pixels. |
 | `max_pixels` | 1 << 30 | Width × height. |
