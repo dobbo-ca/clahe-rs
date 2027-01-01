@@ -1,5 +1,6 @@
 use clahe::{Error, Limits, Params, clahe_u8, clahe_u16};
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 fn rng(seed: &mut u64) -> u64 {
     *seed ^= *seed << 13;
@@ -222,6 +223,33 @@ fn clip_stall_is_an_error_and_keeps_the_image() {
         Err(Error::ClipStall)
     );
     assert_eq!(img, before);
+}
+
+/// 2 x 2 regions of 4080 x 257; each holds every grey value 1..=65535 sixteen times and no 0, so
+/// only bin 0 has room at the end. The redistribution took about bins^2 / 2 steps per unit there.
+#[test]
+fn clip_redistribution_is_not_quadratic_in_bins() {
+    let (rw, rh) = (4080, 257); // rw * rh == 16 * 65535
+    let (w, h) = (2 * rw, 2 * rh);
+    let mut img: Vec<u16> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w % rw, i / w % rh);
+            ((y * rw + x) % 65535 + 1) as u16
+        })
+        .collect();
+    let p = Params {
+        regions_x: 2,
+        regions_y: 2,
+        bins: 65536,
+        clip_limit: 0.94,
+        min: 0,
+        max: 65535,
+    };
+    let t = Instant::now();
+    let r = clahe_u16(&mut img, w, h, &p, &one_thread(), &no_cancel());
+    assert_eq!(r, Err(Error::ClipStall));
+    // Milliseconds now; many seconds before.
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }
 
 #[test]
