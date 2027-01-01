@@ -12,7 +12,7 @@
 
 use crate::{Error, Limits, Params};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Barrier, OnceLock};
+use std::sync::{Barrier, OnceLock, mpsc};
 
 /// The grey value to bin table, for every u16 (and so every u8) value: indexing it with a pixel
 /// needs no bounds check and no clamp.
@@ -239,28 +239,40 @@ pub(crate) fn run<P: Pixel>(
     if threads == 1 {
         work(image, 0, &ctx, None);
     } else {
-        // Whole region rows per thread, as even as possible.
-        let band_len = ysize * width;
-        let mut bands = Vec::with_capacity(threads);
-        let (mut rest, mut k0) = (image, 0);
-        for i in 0..threads {
-            let rows = nry / threads + usize::from(i < nry % threads);
-            let (band, r) = rest.split_at_mut(rows * band_len);
-            bands.push((band, k0));
-            (rest, k0) = (r, k0 + rows);
-        }
-        let barrier = Barrier::new(threads);
+        let barrier = OnceLock::new();
         // ponytail: one scope per call, no shared pool; add a pool if the bench shows the spawns.
         std::thread::scope(|s| {
-            let mut bands = bands.into_iter();
-            let first = bands.next();
-            for (band, k0) in bands {
+            // Start the workers first: if the OS refuses a thread, the call continues with the
+            // ones it has. Each worker waits for its band, so the barrier and the split can count
+            // the threads that exist.
+            let mut workers = Vec::with_capacity(threads - 1);
+            for _ in 1..threads {
+                let (tx, rx) = mpsc::channel::<(&mut [P], usize)>();
                 let (ctx, barrier) = (&ctx, &barrier);
-                s.spawn(move || work(band, k0, ctx, Some(barrier)));
+                let worker = move || {
+                    if let Ok((band, k0)) = rx.recv() {
+                        work(band, k0, ctx, barrier.get());
+                    }
+                };
+                if std::thread::Builder::new().spawn_scoped(s, worker).is_err() {
+                    break;
+                }
+                workers.push(tx);
             }
-            if let Some((band, k0)) = first {
-                work(band, k0, &ctx, Some(&barrier));
+            let threads = workers.len() + 1;
+            let barrier = barrier.get_or_init(|| Barrier::new(threads));
+            // Whole region rows per thread, as even as possible.
+            let band_len = ysize * width;
+            let (mut rest, mut k0) = (image, 0);
+            for (i, tx) in workers.into_iter().enumerate() {
+                let rows = nry / threads + usize::from(i < nry % threads);
+                let (band, r) = rest.split_at_mut(rows * band_len);
+                // The worker is blocked in recv, so the send cannot fail.
+                let _ = tx.send((band, k0));
+                (rest, k0) = (r, k0 + rows);
             }
+            // The last band, for the calling thread.
+            work(rest, k0, &ctx, Some(barrier));
         });
     }
     match err.into_inner() {
